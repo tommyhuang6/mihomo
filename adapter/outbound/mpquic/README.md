@@ -31,7 +31,7 @@ normal Mihomo proxy.
 
 ```sh
 git clone https://github.com/tommyhuang6/mp-quic-go ../mp-quic-go
-git -C ../mp-quic-go checkout --detach a0d5a71cc8c2df8ffdda541f7fd54086a1982bad
+git -C ../mp-quic-go checkout --detach b7be07d965a2538ce023e49773f65d45951d41a2
 go work use ../mp-quic-go
 tags=with_mpquic,with_mpbbr
 go test -tags "$tags" ./adapter/outbound/mpccbridge
