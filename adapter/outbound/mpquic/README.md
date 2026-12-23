@@ -368,3 +368,17 @@ individual members remain independent. Omit `selector-group` and
 `manual-tunnels` to restore the previous Auto-only scope. Other
 outbounds, reconnections after idle timeout and config reloads are not
 part of this migration.
+
+### Optional unified-delay threshold for Auto
+
+Set `direct-delay-threshold: 300` inside the fallback group's `x-mpquic`
+and enable `unified-delay: true`. Omitted or zero disables this policy.
+Only a successful second HEAD on the direct leaf at the group's test URL
+updates the preference. Above 300 ms, Auto prefers a validated automatic
+relay; below 300 ms it prefers direct. Equality and failed measurements
+do not flip the preference. Network changes invalidate old samples.
+Explicit selector choices take precedence. This policy adds no requests:
+it reuses the existing scheduled or manual tests, not continuous QUIC RTT.
+It changes path roles on the same session; native outage detection still
+runs independently. With this option, the Auto display reflects the active
+branch when known, without feeding the display value into group selection.

@@ -42,6 +42,16 @@ func Change(online bool) {
 
 type key struct{}
 
+// ScopeSample also covers manual tests without replacing an existing
+// provider epoch. BeginSample checks the captured epoch at publication.
+func ScopeSample(ctx context.Context) (context.Context, *Epoch) {
+	if e, ok := ctx.Value(key{}).(*Epoch); ok {
+		return ctx, e
+	}
+	e := Current()
+	return context.WithValue(ctx, key{}, e), e
+}
+
 func (e *Epoch) Guard(parent context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.WithValue(parent, key{}, e))
 	stop := contextutils.AfterFunc(e, cancel)

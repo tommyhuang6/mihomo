@@ -23,6 +23,7 @@ proxy-groups:
     proxies: [DIRECT, Relay]
     x-mpquic:
       selector-group: Oracle
+      direct-delay-threshold: 300
       manual-tunnels: ["udp,127.0.0.1:21863,192.0.2.2:9000,RelayA"]
       primary: "127.0.0.1:21862"
       tunnels: ["udp,127.0.0.1:21862,192.0.2.2:9000,DIRECT"]

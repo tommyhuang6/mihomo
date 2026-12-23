@@ -118,9 +118,25 @@ func bindMPQUICFallbacks(cfg *RawConfig, proxies map[string]C.Proxy) ([]LC.Tunne
 				choices[n] = i + 1
 			}
 		}
+		var preferRelay func() bool
+		if value, set := expanded["direct-delay-threshold"]; set {
+			delay, ok := value.(int)
+			if !ok || delay < 0 || delay > 60000 {
+				return nil, errors.New("x-mpquic: direct-delay-threshold must be 0..60000 ms")
+			}
+			if delay > 0 {
+				preferRelay, err = f.WatchMPQUICDelay(uint16(delay))
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
 		transport, err := outbound.NewSharedGroupSession(o, proxies, automatic)
 		if err != nil {
 			return nil, fmt.Errorf("x-mpquic group %q: %w", name, err)
+		}
+		if preferRelay != nil {
+			transport.BindAutoDelay(preferRelay)
 		}
 		f.BindMPQUIC(transport)
 		if selector != nil {

@@ -33,7 +33,7 @@ type rotation struct {
 	fallback        bool
 	policy          GroupPolicy
 	selection       *PathSelection
-	relayPrimary    bool // worker-owned, only true for a validated manual relay
+	relayPrimary    bool // worker-owned, true when a validated relay is preferred
 	choice          int  // latest group result, distinct from a user's preference
 
 	// One worker owns the routes and updates the public snapshot. Callers

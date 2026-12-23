@@ -133,6 +133,15 @@ func NewSharedGroupSession(o MPQUICOption, proxies map[string]C.Proxy, automatic
 	return p, nil
 }
 
+// BindAutoDelay is config-time only. A fallback can opt into the delay
+// policy even without a shared parent selector.
+func (p *mpProxy) BindAutoDelay(preferRelay func() bool) {
+	if p.selection == nil {
+		p.selection = mp.NewPathSelection(len(p.opt.Candidates))
+	}
+	p.selection.AutoPreferRelay = preferRelay
+}
+
 // SelectPath updates the next dial and wakes an existing session without
 // taking the dial mutex or tearing down any application streams.
 func (p *mpProxy) SelectPath(index int) {

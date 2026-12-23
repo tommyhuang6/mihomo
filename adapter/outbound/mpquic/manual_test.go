@@ -39,7 +39,9 @@ func TestManualSelectionKeepsStream(t *testing.T) {
 	}
 	var chain atomic.Int32
 	chain.Store(1)
+	var slow atomic.Bool
 	selection := NewPathSelection(2)
+	selection.AutoPreferRelay = func() bool { return slow.Load() }
 	ctx = WithGroupPolicy(WithFallback(ctx), func() (int, bool) { return int(chain.Load()), false })
 	client, err := DialCandidates(WithPathSelection(ctx, selection), &tls.Config{
 		Certificates: []tls.Certificate{cid}, NextProtos: []string{ALPN},
@@ -125,6 +127,14 @@ func TestManualSelectionKeepsStream(t *testing.T) {
 	}
 
 	chunk("auto", 0, 1)
+	slow.Store(true)
+	chunk("slow direct, Auto uses A", 1, 0)
+	selection.Set(0)
+	chunk("manual direct despite delay", 0, 1)
+	selection.Set(-1)
+	chunk("Auto resumes A", 1, 0)
+	slow.Store(false)
+	chunk("Auto restores direct", 0, 1)
 	selection.Set(1)
 	chunk("manual A", 1, 0)
 	// Simulate a cold relay whose first path validation expires. It must
@@ -158,10 +168,13 @@ func TestManualSelectionKeepsStream(t *testing.T) {
 	links[3].blocked.Store(false)
 	selection.Set(3)
 	chunk("manual only", 3, 0)
+	slow.Store(true)
 	selection.Set(1)
 	selection.Set(2)
 	selection.Set(-1)
-	chunk("last choice wins", 0, 2)
+	chunk("last choice wins, Auto uses B", 2, 0)
+	slow.Store(false)
+	chunk("direct recovers", 0, 2)
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +207,17 @@ func TestManualOnlyRelayScope(t *testing.T) {
 	if order := m.dialOrder(); order[0] != 0 || len(order) != 16 || slices.Contains(order, 16) {
 		t.Fatalf("manual relay leaked into automatic dial order: %v", order)
 	}
+	m.policy = func() (int, bool) { return 2, false }
+	m.selection.AutoPreferRelay = func() bool { return true }
+	if order := m.dialOrder(); order[0] != 2 || order[1] != 0 || slices.Contains(order, 16) {
+		t.Fatalf("slow direct should prefer the automatic winner only: %v", order)
+	}
+	m.selection.Set(0)
+	if order := m.dialOrder(); order[0] != 0 {
+		t.Fatalf("delay overrode explicit direct: %v", order)
+	}
+	m.selection.Set(-1)
+	m.selection.AutoPreferRelay = nil
 	m.current, m.choice = 16, 1
 	m.retries[1].until = now.Add(time.Minute)
 	if i := m.nextRelay(now, m.preference(), false, false); i < 2 || i > 15 {

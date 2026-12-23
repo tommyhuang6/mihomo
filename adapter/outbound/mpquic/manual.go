@@ -11,8 +11,11 @@ import (
 // The zero value is Auto. The automatic pool is a prefix; the last endpoint
 // may be explicitly selectable without joining automatic probes or failover.
 type PathSelection struct {
-	automatic int
-	request   atomic.Int32 // index + 1
+	// AutoPreferRelay is set before dialing. It reads cached measurements
+	// only and cannot override a concrete selector request.
+	AutoPreferRelay func() bool
+	automatic       int
+	request         atomic.Int32 // index + 1
 }
 
 func NewPathSelection(automatic int) *PathSelection {
@@ -75,6 +78,11 @@ func (m *rotation) requestedPath() int {
 	return i
 }
 
+func (m *rotation) slowDirect() bool {
+	return m.selection != nil && m.selection.AutoPreferRelay != nil &&
+		m.selection.request.Load() == 0 && m.selection.AutoPreferRelay()
+}
+
 // Keep the currently serving route until its requested replacement is
 // validated. Promote before demoting; signal both ends over the same QUIC
 // connection. A failed promotion leaves the current role intact.
@@ -83,6 +91,11 @@ func (m *rotation) applySelection(c *quic.Conn) {
 		return
 	}
 	want := m.requestedPath()
+	// Use a validated automatic relay, never a manual-only tunnel or a
+	// merely nominated candidate. Rotation still follows the URL-test winner.
+	if want == -1 && m.slowDirect() && m.current <= m.automaticCount() {
+		want = m.current
+	}
 	relay := want > 0 && m.current != 0
 	if relay == m.relayPrimary || (relay && want != m.current) {
 		return

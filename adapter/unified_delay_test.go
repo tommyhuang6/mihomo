@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/common/underlay"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -125,4 +126,74 @@ func TestUnifiedDelay(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUnifiedDelayBoundary(t *testing.T) {
+	p := NewProxy(&delayTestAdapter{Base: outbound.NewBase(outbound.BaseOption{Name: "loopback"})})
+	defer UnifiedDelay.Store(UnifiedDelay.Swap(true))
+	slow := p.WatchUnifiedDelay("test", 300)
+	for _, sample := range []struct {
+		delay uint16
+		slow  bool
+	}{
+		{300, false}, {301, true}, {300, true}, {0, true}, {299, false},
+	} {
+		p.delayWatches.Load().observe(underlay.Current(), "test", sample.delay)
+		require.Equal(t, sample.slow, slow())
+	}
+}
+
+func TestUnifiedDelayWatch(t *testing.T) {
+	defer UnifiedDelay.Store(UnifiedDelay.Swap(true))
+	defer underlay.Change(underlay.Current().Online)
+	const threshold = 150
+	var phase atomic.Value
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first := requests.Add(1) == 1
+		test := phase.Load().(string)
+		if !first && test == "failed" {
+			w.WriteHeader(503)
+			return
+		}
+		if !first && test == "handover" {
+			underlay.Change(true) // switch networks during an unguarded manual probe
+		}
+		if (first && (test == "warmup" || test == "disabled")) ||
+			(!first && (test == "slow" || test == "handover")) {
+			time.Sleep((threshold + 10) * time.Millisecond)
+		}
+		w.WriteHeader(204)
+	}))
+	defer server.Close()
+	expected, err := utils.NewUnsignedRanges[uint16]("204")
+	require.NoError(t, err)
+	p := NewProxy(&delayTestAdapter{Base: outbound.NewBase(outbound.BaseOption{Name: "loopback"})})
+	slow := p.WatchUnifiedDelay(server.URL, threshold)
+	require.False(t, slow())
+	check := func(test, suffix string, want bool) {
+		t.Helper()
+		phase.Store(test)
+		requests.Store(0)
+		_, err := p.URLTest(t.Context(), server.URL+suffix, expected)
+		if test == "failed" {
+			require.Error(t, err)
+		} else if test != "handover" {
+			require.NoError(t, err)
+		}
+		require.Equal(t, want, slow(), test)
+	}
+	check("warmup", "", false)
+	check("slow", "/other", false)
+	check("failed", "", false)
+	check("slow", "", true)
+	check("failed", "", true)
+	check("fast", "", false)
+	check("slow", "", true)
+	underlay.Change(true)
+	require.False(t, slow())
+	check("handover", "", false)
+	UnifiedDelay.Store(false)
+	check("disabled", "", false)
+	require.Equal(t, int32(1), requests.Load())
 }

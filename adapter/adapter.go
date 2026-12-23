@@ -32,9 +32,47 @@ type internalProxyState struct {
 
 type Proxy struct {
 	C.ProxyAdapter
-	alive   atomic.Bool
-	history *queue.Queue[C.DelayHistory]
-	extra   xsync.Map[string, *internalProxyState]
+	alive        atomic.Bool
+	history      *queue.Queue[C.DelayHistory]
+	extra        xsync.Map[string, *internalProxyState]
+	delayWatches atomic.Pointer[unifiedDelayWatch]
+}
+
+// A direct outbound may be shared by several opt-in fallback groups. Bind
+// these observers once at config load; they never initiate a health check.
+type unifiedDelayWatch struct {
+	url    string
+	limit  uint16
+	slowOn atomic.Pointer[underlay.Epoch]
+	next   *unifiedDelayWatch
+}
+
+func (p *Proxy) WatchUnifiedDelay(url string, limit uint16) func() bool {
+	w := &unifiedDelayWatch{url: url, limit: limit}
+	for {
+		w.next = p.delayWatches.Load()
+		if p.delayWatches.CompareAndSwap(w.next, w) {
+			break
+		}
+	}
+	return func() bool {
+		return UnifiedDelay.Load() && w.slowOn.Load() == underlay.Current()
+	}
+}
+
+// Called only for a successful second request, under BeginSample. Equality
+// and a failed measurement leave the last decision on this network intact.
+func (w *unifiedDelayWatch) observe(epoch *underlay.Epoch, url string, delay uint16) {
+	for ; w != nil; w = w.next {
+		if w.url != url || delay == 0 {
+			continue
+		}
+		if delay > w.limit {
+			w.slowOn.Store(epoch)
+		} else if delay < w.limit {
+			w.slowOn.Store(nil)
+		}
+	}
 }
 
 // Adapter implements C.Proxy
@@ -185,6 +223,13 @@ func warmupBudget(timeout time.Duration) time.Duration {
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
 	var satisfied bool
+	sample, staged := ctx.Value(healthSampleTimeout{}).(time.Duration)
+	unifiedDelay := staged || UnifiedDelay.Load()
+	watches := p.delayWatches.Load()
+	var epoch *underlay.Epoch
+	if unifiedDelay && watches != nil {
+		ctx, epoch = underlay.ScopeSample(ctx)
+	}
 
 	defer func() {
 		release, valid := underlay.BeginSample(ctx)
@@ -218,6 +263,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			alive = false
 		}
 
+		if alive && epoch != nil {
+			watches.observe(epoch, url, t)
+		}
 		state.alive.Store(alive)
 		state.history.Put(record)
 		if state.history.Len() > defaultHistoriesNum {
@@ -226,8 +274,6 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	}()
 
-	sample, staged := ctx.Value(healthSampleTimeout{}).(time.Duration)
-	unifiedDelay := staged || UnifiedDelay.Load()
 	first := ctx
 	if staged {
 		var cancel context.CancelFunc

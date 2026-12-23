@@ -34,6 +34,7 @@ proxy-groups:
   - {name: Relay, type: url-test, proxies: [RelayA, RelayB]}
   - name: Auto
     type: fallback
+    url: http://127.0.0.1/generate_204
     proxies: [DIRECT, Relay]
     x-mpquic:
       primary: "127.0.0.1:21862"
@@ -43,6 +44,7 @@ proxy-groups:
       fallback-group: Auto
       relay-group: Relay
       selector-group: Oracle
+      direct-delay-threshold: 300
       servername: mp.example
       ca: test.crt
       certificate: test.crt
@@ -58,6 +60,9 @@ proxy-groups:
 	for _, tc := range []struct{ name, old, replacement string }{
 		{"shared", "", ""},
 		{"auto-only", "", ""},
+		{"negative-delay", "direct-delay-threshold: 300", "direct-delay-threshold: -1"},
+		{"huge-delay", "direct-delay-threshold: 300", "direct-delay-threshold: 60001"},
+		{"non-numeric-delay", "direct-delay-threshold: 300", "direct-delay-threshold: true"},
 		{"missing-selector", "selector-group: Oracle", "selector-group: Missing"},
 		{"wrong-type", "selector-group: Oracle", "selector-group: Relay"},
 		{"non-loopback", "127.0.0.1:21865", "0.0.0.0:21865"},

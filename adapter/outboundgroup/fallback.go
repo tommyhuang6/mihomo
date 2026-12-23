@@ -24,12 +24,31 @@ type SessionTransport interface {
 }
 
 type Fallback struct {
-	session SessionTransport
+	session   SessionTransport
+	autoDelay func() bool
 	*GroupBase
 	disableUDP     bool
 	testUrl        string
 	selected       atomic.TypedValue[string]
 	expectedStatus string
+}
+
+// WatchMPQUICDelay attaches to the primary leaf, not to a test of the
+// session itself. A fixed choice inside the fallback also takes precedence.
+func (f *Fallback) WatchMPQUICDelay(limit uint16) (func() bool, error) {
+	members := f.Proxies()
+	if len(members) != 2 || f.testUrl == "" {
+		return nil, errors.New("x-mpquic: direct-delay-threshold requires a fallback test URL")
+	}
+	w, ok := members[0].(interface {
+		WatchUnifiedDelay(string, uint16) func() bool
+	})
+	if !ok {
+		return nil, errors.New("x-mpquic: primary does not support unified delay")
+	}
+	slow := w.WatchUnifiedDelay(f.testUrl, limit)
+	f.autoDelay = func() bool { return f.selected.Load() == "" && slow() }
+	return f.autoDelay, nil
 }
 
 // BindMPQUIC is called once, before the configuration is published.
@@ -82,6 +101,27 @@ func (f *Fallback) Close() error {
 }
 
 func (f *Fallback) Now() string {
+	// Show the branch carrying traffic. Never feed this display value
+	// back into Unwrap or the URL-test policy.
+	if f.autoDelay != nil && f.session != nil && f.selected.Load() == "" {
+		paths := f.Proxies()
+		if len(paths) == 2 {
+			active := f.session.ActivePathName(paths[0].Name())
+			if active == paths[0].Name() {
+				return active
+			}
+			if g, ok := paths[1].Adapter().(*URLTest); ok && active != "" {
+				for _, p := range g.Proxies() {
+					if active == p.Name() {
+						return paths[1].Name()
+					}
+				}
+			}
+			if active == "" && f.autoDelay() {
+				return paths[1].Name()
+			}
+		}
+	}
 	proxy := f.findAliveProxy(false)
 	return proxy.Name()
 }

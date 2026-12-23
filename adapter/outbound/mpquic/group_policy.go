@@ -35,6 +35,9 @@ func (m *rotation) dialOrder() []int {
 	order := make([]int, 0, len(m.addrs))
 	order = append(order, 0)
 	choice := m.choice
+	if m.slowDirect() {
+		relayFirst = true
+	}
 	if i := m.requestedPath(); i >= 0 {
 		relayFirst = i > 0
 		if relayFirst {
