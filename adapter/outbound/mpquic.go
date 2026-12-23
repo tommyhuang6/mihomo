@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mp "github.com/metacubex/mihomo/adapter/outbound/mpquic"
@@ -51,6 +52,7 @@ type mpProxy struct {
 	tls        *tls.Config
 	mu         sync.Mutex
 	session    *mpSession
+	active     atomic.Pointer[quic.Conn] // UI reads must not wait for a dial under mu
 	closed     bool
 	stopStatus func()
 	password   string
@@ -130,6 +132,18 @@ func NewMPQUIC(o MPQUICOption) (ProxyAdapter, error) {
 	return &mpProxy{Base: b, opt: o, tls: cfg, stopStatus: stop, password: password}, nil
 }
 
+// ActivePathName is display-only: it must not feed back into group selection.
+func (p *mpProxy) ActivePathName(primary string) string {
+	index, ok := mp.ActiveCandidate(p.active.Load())
+	if !ok || index < 0 || index > len(p.opt.CandidateNames) {
+		return ""
+	}
+	if index == 0 {
+		return primary
+	}
+	return p.opt.CandidateNames[index-1]
+}
+
 // One session across streams and DATAGRAM flows. Never replay a failed
 // application request, even when a subsequent dial can open a new session.
 func (p *mpProxy) get(ctx context.Context) (*mpSession, error) {
@@ -175,6 +189,7 @@ func (p *mpProxy) get(ctx context.Context) (*mpSession, error) {
 		newMux = mp.NewHY2DatagramMux
 	}
 	p.session = &mpSession{users: 1, conn: conn, mux: newMux(conn)}
+	p.active.Store(conn)
 	return p.session, nil
 }
 
@@ -190,6 +205,7 @@ func (p *mpProxy) put(s *mpSession) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if s.users == 0 && p.session == s {
+			p.active.Store(nil)
 			p.session = nil
 			s.conn.CloseWithError(0, "idle")
 		}
@@ -275,6 +291,7 @@ func (p *mpProxy) Close() error {
 		return nil
 	}
 	p.closed = true
+	p.active.Store(nil)
 	p.stopStatus()
 	if p.session != nil {
 		return p.session.conn.CloseWithError(0, "")

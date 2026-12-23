@@ -34,6 +34,7 @@ type pathMetrics struct {
 	loss   float64 // recent loss fraction, not a lifetime average
 	bw     deliveryEstimator
 	lastRX *atomic.Int64 // local UDP relay, if available
+	route  int           // index bound to this validated path; path ID 0 can be a relay
 	failed bool
 }
 
@@ -77,11 +78,11 @@ func (s *scheduler) pathFailed(id quic.PathID) bool {
 	return p != nil && p.failed
 }
 
-func (s *scheduler) bindLastRx(id quic.PathID, last *atomic.Int64) {
+func (s *scheduler) bindRoute(id quic.PathID, index int, last *atomic.Int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p := s.paths[id]; p != nil {
-		p.lastRX = last
+		p.route, p.lastRX = index, last
 	}
 }
 

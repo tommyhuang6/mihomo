@@ -107,3 +107,22 @@ func MPGroupPolicy(o MPQUICOption, proxies map[string]C.Proxy) (mp.GroupPolicy, 
 		return idx, idx != 0 && selected.Name() == r.Name()
 	}, nil
 }
+
+// NewGroupSession builds a private transport, not a selectable proxy. Use the
+// group's own name for connection chains, and derive policy from its members.
+func NewGroupSession(o MPQUICOption, proxies map[string]C.Proxy) (*mpProxy, error) {
+	policy, err := MPGroupPolicy(o, proxies)
+	if err != nil {
+		return nil, err
+	}
+	if policy == nil || o.Name != o.FallbackGroup {
+		return nil, fmt.Errorf("mpquic: expected the owning fallback group")
+	}
+	inner, err := NewMPQUIC(o)
+	if err != nil {
+		return nil, err
+	}
+	p := inner.(*mpProxy)
+	p.policy = policy
+	return p, nil
+}

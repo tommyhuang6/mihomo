@@ -323,3 +323,21 @@ not on manual selection. Only the outer manual selector should list the
 node; leave Auto first. Keep keys and secrets in the client's private home.
 An invalid native configuration or missing credentials fails validation
 rather than silently routing over another transport.
+
+## Inline fallback transport (no new selectable node)
+
+In an MP build, put the native options (without name or type) in
+`x-mpquic` **on the fallback group itself** instead of a top-level
+proxy. Set `path-mode: fallback`, `fallback-group` to the owning name
+and `relay-group` to its second, URL-test member. Keep the first
+member a direct outbound. Use the nested UDP tunnels described above,
+never routed through the owner or an enclosing selector. Do not also
+declare a separate node or a second set of tunnels for the same paths.
+
+The original group provides health checks, manual selection and
+`now`/Unwrap policy. The group's TCP and UDP dialers use the same private
+session. REST adds `mpquicPath` (validated foreground path; empty when
+idle) and `mpquicPreferred` (policy hint). The two can differ when a
+relay does not pass transport validation. Unmarked groups and builds
+without the feature keep ordinary fallback dialing. Switching to another
+standalone outbound is not a session migration.

@@ -16,12 +16,55 @@ import (
 
 type FallbackOption struct{}
 
+// SessionTransport carries data only. The original members remain responsible
+// for health checks and policy, never for dialing streams in this session.
+type SessionTransport interface {
+	C.ProxyAdapter
+	ActivePathName(primary string) string
+}
+
 type Fallback struct {
+	session SessionTransport
 	*GroupBase
 	disableUDP     bool
 	testUrl        string
 	selected       atomic.TypedValue[string]
 	expectedStatus string
+}
+
+// BindMPQUIC is called once, before the configuration is published.
+func (f *Fallback) BindMPQUIC(t SessionTransport) {
+	f.session = t
+}
+
+func (f *Fallback) MPQUICEnabled() bool { return f.session != nil }
+
+func (f *Fallback) MPQUICPath() string {
+	if f.session == nil {
+		return ""
+	}
+	return f.session.ActivePathName(f.GetProxies(false)[0].Name())
+}
+
+// Never present a policy hint as a validated transport path.
+func (f *Fallback) MPQUICPreferred() string {
+	if f.session == nil {
+		return ""
+	}
+	p := f.findAliveProxy(false)
+	if p.Type() == C.URLTest {
+		if leaf := p.Unwrap(nil, false); leaf != nil {
+			return leaf.Name()
+		}
+	}
+	return p.Name()
+}
+
+func (f *Fallback) Close() error {
+	if f.session != nil {
+		return f.session.Close()
+	}
+	return f.GroupBase.Close()
 }
 
 func (f *Fallback) Now() string {
@@ -31,6 +74,9 @@ func (f *Fallback) Now() string {
 
 // DialContext implements C.ProxyAdapter
 func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	if f.session != nil {
+		return f.session.DialContext(ctx, metadata)
+	}
 	proxy := f.findAliveProxy(true)
 	c, err := proxy.DialContext(ctx, metadata)
 	if err == nil {
@@ -54,6 +100,9 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 
 // ListenPacketContext implements C.ProxyAdapter
 func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	if f.session != nil {
+		return f.session.ListenPacketContext(ctx, metadata)
+	}
 	proxy := f.findAliveProxy(true)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
@@ -69,12 +118,18 @@ func (f *Fallback) SupportUDP() bool {
 		return false
 	}
 
+	if f.session != nil {
+		return f.session.SupportUDP()
+	}
 	proxy := f.findAliveProxy(false)
 	return proxy.SupportUDP()
 }
 
 // IsL3Protocol implements C.ProxyAdapter
 func (f *Fallback) IsL3Protocol(metadata *C.Metadata) bool {
+	if f.session != nil {
+		return f.session.IsL3Protocol(metadata)
+	}
 	return f.findAliveProxy(false).IsL3Protocol(metadata)
 }
 
@@ -84,7 +139,7 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
 	for _, proxy := range f.GetProxies(false) {
 		all = append(all, proxy.Name())
 	}
-	return json.Marshal(map[string]any{
+	fields := map[string]any{
 		"type":           f.Type().String(),
 		"now":            f.Now(),
 		"all":            all,
@@ -94,7 +149,12 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
 		"hidden":         f.Hidden(),
 		"icon":           f.Icon(),
 		"emptyFallback":  f.EmptyFallback().Name(),
-	})
+	}
+	if f.session != nil {
+		fields["mpquicPath"] = f.MPQUICPath()
+		fields["mpquicPreferred"] = f.MPQUICPreferred()
+	}
+	return json.Marshal(fields)
 }
 
 // Unwrap implements C.ProxyAdapter

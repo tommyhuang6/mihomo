@@ -741,7 +741,10 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 
 	config.Users = parseAuthentication(rawCfg.Authentication)
 
-	config.Tunnels = rawCfg.Tunnels
+	config.Tunnels, err = bindMPQUICFallbacks(rawCfg, proxies)
+	if err != nil {
+		return nil, err
+	}
 	// verify tunnels
 	for _, t := range config.Tunnels {
 		if len(t.Proxy) > 0 {

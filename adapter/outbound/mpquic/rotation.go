@@ -178,7 +178,7 @@ func (m *rotation) preference() int {
 func (m *rotation) register(c *quic.Conn, i int) {
 	r := m.routes[i]
 	if s, ok := c.MultipathController().(*scheduler); ok {
-		s.bindLastRx(r.id, &r.relay.lastRX)
+		s.bindRoute(r.id, i, &r.relay.lastRX)
 		if m.fallback && len(m.addrs) > 2 && m.failureWake == nil {
 			m.failureWake = make(chan struct{}, 1)
 			s.mu.Lock()

@@ -108,7 +108,7 @@ func TestACKAffinityAndEscape(t *testing.T) {
 	for i, p := range ctx.Paths {
 		s.RegisterPath(p)
 		s.OnPacketAcked(quic.PathEvent{PathID: p.ID, SmoothedRTT: time.Duration(50+i*200) * time.Millisecond})
-		s.bindLastRx(p.ID, &rx[i])
+		s.bindRoute(p.ID, i, &rx[i])
 		rx[i].Store(now.UnixNano())
 	}
 	for i := 0; i < 16; i++ {

@@ -60,6 +60,10 @@ func expandMPQUIC(mapping map[string]any) (map[string]any, error) {
 	if mapping["type"] != "socks5" || name == "" || err != nil || !ip.IsLoopback() || ip.Zone() != "" {
 		return nil, errors.New("x-mpquic requires a named loopback SOCKS5 proxy")
 	}
+	return nativeMPOptions(name, raw)
+}
+
+func nativeMPOptions(name string, raw any) (map[string]any, error) {
 	options, ok := raw.(map[string]any)
 	if !ok {
 		return nil, errors.New("x-mpquic must be a mapping")

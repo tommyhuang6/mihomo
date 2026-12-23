@@ -119,6 +119,10 @@ func TestGroupPolicyKeepsStream(t *testing.T) {
 				if used < uint64(len(body)) || idle > 4096 {
 					t.Fatalf("step %d: active=%d standby=%d", step, used, idle)
 				}
+				want := map[*localRelay]int{direct: 0, a: 1, b: 2}[active]
+				if got, ok := ActiveCandidate(client); !ok || got != want {
+					t.Fatalf("step %d: display reported (%d, %t), carrying path %d", step, got, ok, want)
+				}
 			}
 			if first == "direct" {
 				chunk(1, direct, a)
