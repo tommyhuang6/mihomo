@@ -996,6 +996,9 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	if err := validateDialerProxies(proxies); err != nil {
 		return nil, nil, err
 	}
+	if err := outbound.BindMPQUICGroups(proxies); err != nil {
+		return nil, nil, err
+	}
 
 	return proxies, providersMap, nil
 }

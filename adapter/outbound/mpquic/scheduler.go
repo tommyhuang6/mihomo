@@ -22,6 +22,9 @@ type scheduler struct {
 	ackOnly  bool
 	ackRun   uint32
 	ackStart time.Time
+
+	// Only attached to fallback clients with multiple relay candidates.
+	failureWake chan<- struct{}
 }
 
 type pathMetrics struct {
@@ -57,6 +60,10 @@ func (s *scheduler) UpdatePathState(id quic.PathID, u quic.PathStateUpdate) {
 		if p.failed != *u.PotentiallyFailed {
 			for _, path := range s.paths {
 				path.health.reset()
+			}
+			select {
+			case s.failureWake <- struct{}{}:
+			default:
 			}
 		}
 		p.failed = *u.PotentiallyFailed

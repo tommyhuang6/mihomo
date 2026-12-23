@@ -112,7 +112,7 @@ func (m *rotation) replaceNetworkPath(c *quic.Conn, i int) error {
 		_ = c.ClosePath(fresh.id)
 		return context.Canceled
 	}
-	if i == 0 {
+	if !m.backup(i) {
 		if err := c.SetPathStatus(fresh.id, quic.PathStatusAvailable); err != nil {
 			_ = c.ClosePath(fresh.id)
 			return err
@@ -141,10 +141,16 @@ func (m *rotation) handover(c *quic.Conn) {
 	for i, r := range m.routes {
 		m.stale[i] = r != nil
 	}
-	// Refresh DIRECT first; if that fails the relay must get its own
-	// opportunity before retrying. Never retry a successful replacement.
+	// Refresh the preferred path first. Don't retry a working replacement.
+	order := []int{0}
+	if m.current != 0 {
+		order = append(order, m.current)
+		if m.relayFirst {
+			order[0], order[1] = order[1], order[0]
+		}
+	}
 	for attempt := 0; attempt < 2; attempt++ {
-		for _, i := range []int{0, m.current} {
+		for _, i := range order {
 			if c.Context().Err() != nil || len(m.changed) != 0 {
 				return
 			}
@@ -153,9 +159,6 @@ func (m *rotation) handover(c *quic.Conn) {
 					// A subsequent attempt opens another port, never the old mapping.
 					m.stale[i] = true
 				}
-			}
-			if m.current == 0 {
-				break
 			}
 		}
 	}

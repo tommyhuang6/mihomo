@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/callback"
@@ -20,6 +21,7 @@ type URLTestOption struct {
 
 type URLTest struct {
 	*GroupBase
+	selectionMu    sync.Mutex // Reset may overlap an in-flight fastSingle computation
 	selected       string
 	testUrl        string
 	expectedStatus string
@@ -49,6 +51,8 @@ func (u *URLTest) Set(name string) error {
 }
 
 func (u *URLTest) ForceSet(name string) {
+	u.selectionMu.Lock()
+	defer u.selectionMu.Unlock()
 	u.selected = name
 	u.fastSingle.Reset()
 }
@@ -103,6 +107,8 @@ func (u *URLTest) healthCheck() {
 func (u *URLTest) fast(touch bool) C.Proxy {
 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
 		proxies := u.GetProxies(touch)
+		u.selectionMu.Lock()
+		defer u.selectionMu.Unlock()
 		if u.selected != "" {
 			for _, proxy := range proxies {
 				if !proxy.AliveForTestUrl(u.testUrl) {
@@ -167,13 +173,16 @@ func (u *URLTest) MarshalJSON() ([]byte, error) {
 	for _, proxy := range u.GetProxies(false) {
 		all = append(all, proxy.Name())
 	}
+	u.selectionMu.Lock()
+	selected := u.selected
+	u.selectionMu.Unlock()
 	return json.Marshal(map[string]any{
 		"type":           u.Type().String(),
 		"now":            u.Now(),
 		"all":            all,
 		"testUrl":        u.testUrl,
 		"expectedStatus": u.expectedStatus,
-		"fixed":          u.selected,
+		"fixed":          selected,
 		"hidden":         u.Hidden(),
 		"icon":           u.Icon(),
 		"emptyFallback":  u.EmptyFallback().Name(),

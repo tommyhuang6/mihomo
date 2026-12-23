@@ -2,7 +2,13 @@
 
 package outbound
 
-import "errors"
+import (
+	"errors"
+
+	C "github.com/metacubex/mihomo/constant"
+)
+
+func BindMPQUICGroups(map[string]C.Proxy) error { return nil }
 
 type MPQUICOption struct{ BasicOption }
 

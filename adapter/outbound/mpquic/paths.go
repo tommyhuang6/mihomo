@@ -158,8 +158,13 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		return nil, err
 	}
 	m.fallback, _ = ctx.Value(fallbackKey{}).(bool)
+	if m.fallback {
+		m.policy, _ = ctx.Value(groupPolicyKey{}).(GroupPolicy)
+		m.readPolicy()
+	}
 	var failures error
-	for i, addr := range m.addrs {
+	for pos, i := range m.dialOrder() {
+		addr := m.addrs[i]
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -169,7 +174,7 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 			continue
 		}
 		timeout := 6 * time.Second
-		if i+1 < len(m.addrs) {
+		if pos+1 < len(m.addrs) {
 			timeout = 2 * time.Second
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -177,6 +182,12 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		cfg := Config()
 		if m.fallback {
 			cfg.MaxPaths = handoverPathIDs
+			// A receiver with no outstanding packets otherwise waits up to
+			// 10s before noticing a silent relay. Only the explicit group
+			// bridge with another relay to try needs the shorter idle PING.
+			if m.policy != nil && len(group) > 1 {
+				cfg.KeepAlivePeriod = time.Second
+			}
 		}
 		c, err := r.tr.Dial(dialCtx, m.addrs[0], tlsConfig, cfg)
 		cancel()
@@ -190,9 +201,9 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 			r.close()
 			return nil, errors.New("mpquic: peer did not negotiate multipath")
 		}
-		// The handshake can succeed on a relay first. Path 0 then remains
-		// usable on its own, but yields when the direct path is validated.
-		if m.fallback && i != 0 {
+		// Even a standby can complete the handshake when the preferred
+		// route is down. A lone backup remains usable.
+		if m.backup(i) {
 			if err := c.SetPathStatus(0, quic.PathStatusBackup); err != nil {
 				c.CloseWithError(0, "")
 				r.close()

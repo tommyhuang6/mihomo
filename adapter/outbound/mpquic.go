@@ -23,6 +23,8 @@ type MPQUICOption struct {
 	Primary        string   `proxy:"primary"`
 	Secondary      string   `proxy:"secondary,omitempty"`
 	PathMode       string   `proxy:"path-mode,omitempty"`
+	FallbackGroup  string   `proxy:"fallback-group,omitempty"`
+	RelayGroup     string   `proxy:"relay-group,omitempty"`
 	Candidates     []string `proxy:"candidates,omitempty"`
 	CandidateNames []string `proxy:"candidate-names,omitempty"`
 	Tolerance      int      `proxy:"tolerance,omitempty"`
@@ -52,6 +54,7 @@ type mpProxy struct {
 	closed     bool
 	stopStatus func()
 	password   string
+	policy     mp.GroupPolicy
 }
 
 func mpSecret(file string) (string, error) {
@@ -153,6 +156,11 @@ func (p *mpProxy) get(ctx context.Context) (*mpSession, error) {
 	}
 	if p.opt.PathMode == "fallback" {
 		ctx = mp.WithFallback(ctx)
+	}
+	if p.policy != nil {
+		ctx = mp.WithGroupPolicy(ctx, p.policy)
+	} else if p.opt.FallbackGroup != "" || p.opt.RelayGroup != "" {
+		return nil, fmt.Errorf("mpquic: unbound groups; define the node in the main proxies list")
 	}
 	conn, err := mp.DialCandidates(ctx, p.tls, p.opt.Primary, p.opt.Candidates, time.Duration(p.opt.Tolerance)*time.Millisecond, time.Duration(p.opt.Interval)*time.Second)
 	if err != nil {

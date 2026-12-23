@@ -1,7 +1,7 @@
 # Experimental MPQUIC outbound (opt-in)
 
 Base: MetaCubeX/mihomo v1.19.35. No replacement for HY2, no changes to
-fallback, URL testing, or the root dependency graph. This is a separate
+ordinary group selection rules, defaults, or the root dependency graph. This is a separate
 client/server protocol (`mihomo-mp/1`) over the IETF multipath implementation
 in qoke/mp-quic-go v0.3.1, **not** wire-compatible with Hysteria. The original
 HY2 port, TLS config and credentials must remain separate. Do not deploy this
@@ -152,6 +152,44 @@ Run `TestNativeFallback`, `TestMultipathNetworkHandover`, and
 `TestMultipathHandoverProbeFailure` for primary failure/recovery, simultaneous
 blackholes of previous NAT mappings, repeated replacements, and rejection
 of an unreachable new path.
+
+## Follow existing groups in a single core (opt-in)
+
+For a top-level MP proxy in the **same config** as the groups, add:
+
+```yaml
+    path-mode: fallback
+    fallback-group: Auto
+    relay-group: Oracle链式优选
+    # Keep the existing primary, certificate fields and UDP tunnels.
+    candidates: [127.0.0.1:19863, 127.0.0.1:19864]
+    candidate-names: ["Relay B", "Relay A"]
+```
+
+The fallback group must be ordered [single primary, named URL-test group].
+Map each URL-test leaf's exact name to its corresponding raw UDP tunnel
+by position in the two lists above, **not** by the group's current order.
+Don't include the MP proxy itself, directly or indirectly, in either group.
+Keep it a separate option on the outer manual selector. All paths must
+reach the same MP listener. Existing HY2 health checks are policy hints,
+not proof that the separate MP service works on the selected route.
+
+The worker samples the real groups on dial and during maintenance (normally
+once per second). This touches lazy providers but does not run another URL
+test or repeat a parallel relay sweep. Group caches, tolerance, health-check
+intervals and manual choices still apply. An explicit local MP relay choice
+overrides the URL-test candidate until cleared, not the decision about when
+to use a relay. A new route must validate before replacing a working one.
+The transport can rescue a stream on another route while group results lag.
+After a relay fails, one immediate attempt bypasses ordinary probe pacing;
+failed candidates still back off. Group-linked sessions with at least two
+relay candidates request a 1s idle QUIC keepalive instead of 10s. This can
+increase idle radio activity. Neither interval is a recovery deadline.
+
+Omitting both group fields retains the independent MP policy. Omitting
+`path-mode` as well retains aggregation. Choosing the original Auto opens
+ordinary connections; existing streams are not moved between protocols.
+An external SOCKS sidecar doesn't share the app's group objects.
 
 ## Relay pool and local status
 

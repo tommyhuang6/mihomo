@@ -25,8 +25,13 @@ type rotation struct {
 	routes          []*route
 	tolerance, step time.Duration
 	wake            chan struct{}
+	failureWake     chan struct{} // coalesced QUIC state changes, not user requests
+	failedRelay     *route        // worker only: consume each failure edge once
 	cursor          int
-	fallback        bool // immutable: relays stay Backup after selection
+	fallback        bool
+	policy          GroupPolicy
+	choice          int  // latest group result, distinct from a user's preference
+	relayFirst      bool // maintained by the single path worker
 
 	// One worker owns the routes and updates the public snapshot. Callers
 	// never wait on network operations while inspecting/changing preference.
@@ -164,6 +169,9 @@ func PreferRelay(c *quic.Conn, endpoint string) error {
 func (m *rotation) preference() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.preferred == 0 {
+		return m.choice
+	}
 	return m.preferred
 }
 
@@ -171,6 +179,12 @@ func (m *rotation) register(c *quic.Conn, i int) {
 	r := m.routes[i]
 	if s, ok := c.MultipathController().(*scheduler); ok {
 		s.bindLastRx(r.id, &r.relay.lastRX)
+		if m.fallback && len(m.addrs) > 2 && m.failureWake == nil {
+			m.failureWake = make(chan struct{}, 1)
+			s.mu.Lock()
+			s.failureWake = m.failureWake
+			s.mu.Unlock()
+		}
 	}
 	statusRoute(c, r.id, r.relay, i)
 	log.Printf("mpquic: validated path %d via local relay %d", r.id, r.relay.target.Port)
@@ -188,6 +202,21 @@ func activeRoute(c *quic.Conn, r *route) bool {
 func failedRoute(c *quic.Conn, r *route) bool {
 	s, ok := c.MultipathController().(*scheduler)
 	return ok && s.pathFailed(r.id)
+}
+
+// A newly failed or removed relay must not wait for the previous probe's
+// pacing deadline. Keep candidate backoffs, even on an emergency handoff.
+func (m *rotation) relayFailureEdge(previous int, failed bool) bool {
+	if !m.fallback || len(m.addrs) <= 2 {
+		return false
+	}
+	var lost *route
+	if failed && m.current != 0 {
+		lost = m.routes[m.current]
+	}
+	first := lost != nil && lost != m.failedRelay
+	m.failedRelay = lost
+	return first || previous != m.current
 }
 
 func (m *rotation) refresh(c *quic.Conn) {
@@ -229,7 +258,7 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 	m.stale[i] = false
 	replacing := i != 0 && m.current != 0
 	before := r.relay.tx.Load()
-	err := m.validate(c, r, replacing || (m.fallback && i != 0), 6*time.Second)
+	err := m.validate(c, r, replacing || m.backup(i), 6*time.Second)
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
@@ -250,6 +279,7 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 	}
 	if replacing {
 		old := m.routes[m.current]
+		m.readPolicy() // the group could have changed while validating
 		want := m.preference()
 		oldRTT := old.rtt
 		if s, ok := c.MultipathController().(*scheduler); ok {
@@ -260,9 +290,9 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 		// The candidate is still marked Backup. A preference may have
 		// changed while validating it, so re-check before retiring anything.
 		replace := want == i || !activeRoute(c, old) || failedRoute(c, old) ||
-			(want == 0 && r.rtt > 0 && oldRTT > m.tolerance && r.rtt < oldRTT-m.tolerance)
+			(m.policy == nil && want == 0 && r.rtt > 0 && oldRTT > m.tolerance && r.rtt < oldRTT-m.tolerance)
 		status := quic.PathStatusAvailable
-		if m.fallback {
+		if m.backup(i) {
 			status = quic.PathStatusBackup
 		}
 		if !replace || failedRoute(c, r) || c.SetPathStatus(r.id, status) != nil {
@@ -405,25 +435,32 @@ func (m *rotation) maintain(c *quic.Conn) {
 		}
 		previous := m.current
 		m.refresh(c)
+		if m.readPolicy() {
+			retryRelay = time.Time{}
+		}
+		m.reconcile(c) // don't delay a role change behind a slow probe
 		now := time.Now()
-		if !m.direct && !now.Before(retryDirect) {
+		failed := m.current != 0 && failedRoute(c, m.routes[m.current])
+		urgent := m.relayFailureEdge(previous, failed)
+		if !urgent && !m.direct && !now.Before(retryDirect) {
 			if err := m.probe(c, 0); err != nil {
 				log.Printf("mpquic: direct probe: %v", err)
 			}
 			retryDirect = time.Now().Add(5 * time.Second)
 			now = time.Now()
+			failed = m.current != 0 && failedRoute(c, m.routes[m.current])
+			urgent = m.relayFailureEdge(previous, failed)
 		}
 		want := m.preference()
-		failed := m.current != 0 && failedRoute(c, m.routes[m.current])
 		if want != 0 && want == previous && (failed || m.current != previous) {
 			m.holdPreferred(want, now)
 		}
 		var i int
-		if !now.Before(retryRelay) {
+		if urgent || !now.Before(retryRelay) {
 			// If all paths are backups, QUIC may use them all. Do not
 			// introduce a second healthy relay just to measure it during
 			// an outage. Manual requests and failure recovery still run.
-			due := !now.Before(next) && (!m.fallback || (m.direct && !failedRoute(c, m.routes[0])))
+			due := m.policy == nil && !now.Before(next) && (!m.fallback || (m.direct && !failedRoute(c, m.routes[0])))
 			i = m.nextRelay(now, want, failed, due)
 		}
 		if i != 0 {
@@ -435,7 +472,11 @@ func (m *rotation) maintain(c *quic.Conn) {
 			}
 			next = now.Add(m.step)
 			retryRelay = time.Now().Add(3 * time.Second)
+			if m.policy != nil && m.preference() != want {
+				retryRelay = time.Time{}
+			}
 		}
+		m.reconcile(c)
 		if !now.Before(report) {
 			m.report(c)
 			report = now.Add(30 * time.Second)
@@ -444,6 +485,9 @@ func (m *rotation) maintain(c *quic.Conn) {
 		case <-c.Context().Done():
 			return
 		case <-tick.C:
+		case <-m.failureWake:
+			// Re-read the current path's state; never reset a preferred
+			// relay's cooldown on a stale or unrelated notification.
 		case <-m.changed:
 			m.handover(c)
 		case <-m.wake:
