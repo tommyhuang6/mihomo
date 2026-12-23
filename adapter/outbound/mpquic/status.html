@@ -84,7 +84,10 @@ footer{line-height:1.7}
 <p class="note" id="result" role="status"></p>
 </section>
 <section>
-<div class="row"><h2>主动探测</h2><small>每次 1 MiB · 间隔 30 秒</small></div>
+<div class="row"><h2>主动探测</h2><small>间隔 30 秒 · 限时 20 秒</small></div>
+<div class="row tools"><label for="sizeMiB">单次数据量</label>
+<select id="sizeMiB"><option value="1" selected>1 MiB</option><option value="4">4 MiB</option><option value="8">8 MiB</option></select></div>
+<p class="note">点一次只测一个方向。选择大小不消耗测试流量，实际用量还包括协议开销和重传。中途失败也可能消耗流量。</p>
 <div class="row tools"><button id="probe">↓ 测下载</button><button id="probeUp">↑ 测上传</button></div>
 <p class="note" id="cooldown"></p>
 <p class="note" id="speed" role="status"></p>
@@ -136,11 +139,15 @@ async function api(path,data){
   }
   const ctrl=new AbortController();
   opt.signal=ctrl.signal;
-  const id=setTimeout(()=>ctrl.abort(),path==='benchmark'?45000:6000);
+  const id=setTimeout(()=>ctrl.abort(),path==='benchmark'?25000:6000);
   try{
     const r=await fetch('/api/'+path,opt);
+    if(path==='benchmark'){
+      const wait=Number(r.headers.get(r.status===429?'Retry-After':'X-Probe-Wait'));
+      if(wait>0)nextProbe=Date.now()+wait*1000
+    }
     if(r.status===401||r.status===403){login('未获授权，请核对状态令牌。');throw Error('未获授权')}
-    if(!r.ok)throw Error(({409:'会话已切换，请重试',429:'探测过于频繁，稍后再试',501:'当前协议不支持探测',503:'没有可用会话'})[r.status]||'请求失败 · '+r.status);
+    if(!r.ok)throw Error(({409:'会话已切换，请重试',429:'已有探测或正在冷却，本次未发起探测',502:'探测未完成，未计算速率，请稍后重试',501:'当前协议不支持探测',503:'没有可用会话'})[r.status]||'请求失败 · '+r.status);
     if(path==='prefer')return;
     return await r.json()
   }finally{clearTimeout(id)}
@@ -198,12 +205,14 @@ function draw(d){
     }
     choice.value=String(d.preferred||0)
   }
+  if(d.probeWait>0&&!probing)nextProbe=Date.now()+d.probeWait*1000;
   current=d;lastAt=now;controls()
 }
 function controls(){
   const on=!!current?.session,wait=Math.ceil((nextProbe-Date.now())/1000);
   $('choice').disabled=$('apply').disabled=!on||!current.candidates||applying;
-  $('probe').disabled=$('probeUp').disabled=!on||current.canProbe===false||probing||wait>0;
+  $('sizeMiB').disabled=probing;
+  $('probe').disabled=$('probeUp').disabled=!on||!current.canProbe||probing||wait>0;
   $('cooldown').textContent=!on?'':current.canProbe===false?'当前协议不支持主动探测':probing?'探测中…':wait>0?'下一次探测：'+wait+' 秒':''
 }
 async function poll(){
@@ -229,12 +238,14 @@ $('apply').onclick=async()=>{
   }catch(e){if(current?.session===session)$('result').textContent=e.message}finally{applying=false;controls()}
 };
 async function probe(upload){
-  if(!current?.session||current.canProbe===false||probing||Date.now()<nextProbe)return;
+  const sizeMiB=Number($('sizeMiB').value);
+  if(!current?.session||!current.canProbe||probing||Date.now()<nextProbe||![1,4,8].includes(sizeMiB))return;
   const session=current.session;
-  probing=true;nextProbe=Date.now()+30000;controls();$('speed').textContent='';
+  probing=true;controls();$('speed').textContent=(upload?'上传':'下载')+'目标：'+sizeMiB+' MiB';
   try{
-    const res=await api('benchmark',upload?{session,upload:true}:{session});
-    if(current?.session===session)$('speed').textContent=(upload?'上传':'下载')+'平均速率 '+rate(res.bytes/res.seconds)+' · '+Number(res.seconds).toFixed(2)+' 秒'
+    const res=await api('benchmark',{session,upload,sizeMiB});
+    if(res.bytes!==sizeMiB*1048576||!Number.isFinite(res.seconds)||res.seconds<=0)throw Error('探测结果不完整');
+    if(current?.session===session)$('speed').textContent=(upload?'上传':'下载')+' '+sizeMiB+' MiB · 平均速率 '+rate(res.bytes/res.seconds)+' · '+Number(res.seconds).toFixed(2)+' 秒'
   }catch(e){if(current?.session===session)$('speed').textContent=e.message}finally{probing=false;controls()}
 }
 $('probe').onclick=()=>probe(false);

@@ -31,7 +31,7 @@ normal Mihomo proxy.
 
 ```sh
 git clone https://github.com/tommyhuang6/mp-quic-go ../mp-quic-go
-git -C ../mp-quic-go checkout --detach 63aed685d5e36b8c6d80704e4249b84a12b539f3
+git -C ../mp-quic-go checkout --detach a4dab7b7953bb247e6490c9ea0f942df3e4ceda3
 go work use ../mp-quic-go
 tags=with_mpquic,with_mpbbr
 go test -tags "$tags" ./adapter/outbound/mpccbridge
@@ -127,11 +127,14 @@ random 32-byte hex token in a mode-0600 file inside the client home. Open
 the loopback URL and enter that token, not a proxy password. One page per
 process. It reports local application bytes, per-path wire counters, local
 sender ACK delivery rate, estimated capacity and confidence, not remote
-download capacity. Manual 1 MiB up/down probes on the native protocol run
-only in the current authenticated session (at most one per 30s). Selecting
+download capacity. Manual up/down probes (1 MiB default; 4 or 8 MiB optional) run
+only in the current authenticated native-protocol session (at most one per 30s; 20s timeout). Selecting
 a relay here requests validation before switching; it never evicts a
 working relay for an unreachable candidate. Changes last for this session.
-The new relay is probed as a backup before retiring the old one. Initial
+The new relay is probed as a backup before retiring the old one. Relay
+comparison starts at the first outgoing datagram, not while waiting for a
+free path ID. A failed preference is retried with backoff when alternatives
+are available. An explicit reselection clears the backoff. Initial
 handshakes are sequential under a bounded dial deadline; a full sweep is
 not guaranteed during a cold-start outage.
 
@@ -153,6 +156,15 @@ not guaranteed during a cold-start outage.
   independent paced sender per path and can copy a client-initiated stream's
   small opening frame (at most 1150 bytes, 8 attempts per 200 ms per
   connection). QUIC deduplicates stream offsets. No duplicated UDP payloads.
+* With the above transport revision, the sender recognizes queued STREAM
+  retransmissions and can defer fresh bulk data for a paced fast path by at
+  most 2 ms when a weaker path is the only immediately sendable candidate.
+  It does not sleep or delay PTO probes. The optional BBR bridge can bound
+  flight on a substantially lagging path with sustained queue inflation and
+  a more productive peer. The bound expires, reopens for capacity sampling,
+  and backs off when delay does not respond. Duplicate opening frames do not
+  train the acknowledged delivery estimator. ACK-only packets do not consume
+  the BBR data pacing budget.
 * TestRelayRotationStress exercises a single stream and TCP socket through
   30 local relay changes. TestMultipathUDPFailover verifies recovery of the
   existing flow after a blackhole, not lossless delivery.
@@ -165,3 +177,34 @@ not guaranteed during a cold-start outage.
   remove the optional entries and stop the separate server. Keep independent
   administrative access throughout testing. The client and server must be
   running for the optional node; startup persistence is deployment-specific.
+
+
+## Checking single-stream aggregation
+
+The shaped benchmarks run entirely over loopback using a temporary mutual-TLS
+identity, one QUIC stream per transfer and a byte-for-byte content check.
+They cover separate and shared FIFO serializers, asymmetric paths, and
+single-path controls. `goodput-Mbps` uses verified application payload bytes;
+the per-path wire counters include overhead. The handshake is not timed.
+
+To test the tagged BBR bridge without adding an import of the root repository
+to the standalone module's dependency graph, run in a disposable checkout
+with the BBR workspace above:
+
+```sh
+(
+  set -eu
+  cd adapter/outbound/mpquic
+  test ! -e zz_bridge_test.go
+  trap 'rm zz_bridge_test.go' EXIT
+  printf '%s\n' 'package mpquic_test' 'import _ "github.com/metacubex/mihomo/adapter/outbound/mpccbridge"' > zz_bridge_test.go
+  go test -tags with_mpquic,with_mpbbr -timeout 3m -count=1 .
+  go test -tags with_mpquic,with_mpbbr -run '^$' -bench '^BenchmarkShaped(Large)?Download$' -benchtime=1x -count=1 -timeout 5m .
+)
+```
+
+Use independent physical-network controls in the field. If an Android VPN
+captures traffic from a standalone helper, an outbound named DIRECT in
+that helper is not evidence that its socket used the physical interface.
+Compare the same payload sizes in alternating order, report timeouts, and
+keep server-only tests separate from external HTTPS tests.

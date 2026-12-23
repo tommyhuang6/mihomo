@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,6 +111,7 @@ type statusSnapshot struct {
 	Candidates int            `json:"candidates"`
 	Names      []string       `json:"names,omitempty"`
 	CanProbe   bool           `json:"canProbe"`
+	ProbeWait  int            `json:"probeWait,omitempty"`
 	Preferred  int            `json:"preferred"`
 	Selected   int            `json:"selected"`
 	Paths      []pathSnapshot `json:"paths"`
@@ -259,6 +261,7 @@ func (b *statusBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && r.URL.Path == "/api/status" {
 		h.Set("Content-Type", "application/json")
 		out := s.snapshot()
+		out.ProbeWait = b.probeWait(time.Now())
 		if out.Candidates == len(b.names) {
 			out.Names = b.names
 		}
@@ -304,16 +307,20 @@ func (b *statusBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported protocol", http.StatusNotImplemented)
 		return
 	}
+	if r.Context().Err() != nil {
+		return
+	}
 	if !b.beginProbe(time.Now()) {
-		h.Set("Retry-After", "30")
+		h.Set("Retry-After", strconv.Itoa(max(1, b.probeWait(time.Now()))))
 		http.Error(w, "please retry later", http.StatusTooManyRequests)
 		return
 	}
 	defer func() { b.mu.Lock(); b.running = false; b.mu.Unlock() }()
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), benchTimeout)
 	defer cancel()
-	const size = 1 << 20
+	size := req.SizeMiB << 20
 	elapsed, err := Benchmark(ctx, s.conn, size, req.Upload)
+	h.Set("X-Probe-Wait", strconv.Itoa(b.probeWait(time.Now())))
 	if err != nil || elapsed <= 0 {
 		http.Error(w, "probe failed", http.StatusBadGateway)
 		return
@@ -322,10 +329,26 @@ func (b *statusBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"bytes": size, "seconds": elapsed.Seconds()})
 }
 
+const probeInterval = 30 * time.Second
+
+// The cooldown belongs to the board, not the tab, direction or probe size.
+func (b *statusBoard) probeWait(now time.Time) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	left := b.last.Add(probeInterval).Sub(now)
+	if left <= 0 {
+		if b.running {
+			return 1
+		}
+		return 0
+	}
+	return int((left + time.Second - 1) / time.Second)
+}
+
 func (b *statusBoard) beginProbe(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.running || now.Sub(b.last) < 30*time.Second {
+	if b.running || now.Sub(b.last) < probeInterval {
 		return false
 	}
 	b.running, b.last = true, now
@@ -341,9 +364,10 @@ type statusCommand struct {
 	Session   uint64
 	Candidate *int
 	Upload    bool
+	SizeMiB   int
 }
 
-// Only the session, relay index OR upload direction may be submitted. Reject
+// Only the session and relay index OR probe options may be submitted. Reject
 // duplicate fields, nulls and ambiguous requests instead of performing a
 // different action or charging the user for an unintended download.
 func readStatusCommand(src io.Reader, prefer bool) (statusCommand, error) {
@@ -373,12 +397,24 @@ func readStatusCommand(src io.Reader, prefer bool) (statusCommand, error) {
 				return cmd, bad
 			}
 			cmd.Upload = *upload
+		case "sizeMiB":
+			if prefer || cmd.SizeMiB != 0 || d.Decode(&cmd.SizeMiB) != nil {
+				return cmd, bad
+			}
+			switch cmd.SizeMiB {
+			case 1, 4, 8:
+			default:
+				return cmd, bad
+			}
 		default:
 			return cmd, bad
 		}
 	}
 	if tok, err := d.Token(); err != nil || tok != json.Delim('}') || d.Decode(&struct{}{}) != io.EOF || cmd.Session == 0 || (prefer && cmd.Candidate == nil) {
 		return cmd, bad
+	}
+	if !prefer && cmd.SizeMiB == 0 {
+		cmd.SizeMiB = 1 // Legacy benchmark requests omit the size.
 	}
 	return cmd, nil
 }

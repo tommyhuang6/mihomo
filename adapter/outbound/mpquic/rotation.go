@@ -20,6 +20,8 @@ type rotation struct {
 	routes          []*route
 	tolerance, step time.Duration
 	wake            chan struct{}
+	cursor          int
+	preferredAfter  time.Time
 
 	// One worker owns the routes and updates the public snapshot. Callers
 	// never wait on network operations while inspecting/changing preference.
@@ -206,7 +208,7 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 		// The candidate is still marked Backup. A preference may have
 		// changed while validating it, so re-check before retiring anything.
 		replace := want == i || !activeRoute(c, old) || failedRoute(c, old) ||
-			(want == 0 && oldRTT > m.tolerance && r.rtt < oldRTT-m.tolerance)
+			(want == 0 && r.rtt > 0 && oldRTT > m.tolerance && r.rtt < oldRTT-m.tolerance)
 		if !replace || failedRoute(c, r) || c.SetPathStatus(r.id, quic.PathStatusAvailable) != nil {
 			if err := c.ClosePath(r.id); err == nil || errors.Is(err, quic.ErrPathClosed) {
 				statusRoute(c, r.id, nil, 0)
@@ -245,6 +247,28 @@ func (m *rotation) report(c *quic.Conn) {
 	}
 }
 
+// Keep a failed preference but let other candidates restore redundancy
+// before retrying it. An explicit user selection clears this hold.
+const preferredBackoff = 15 * time.Second
+
+func (m *rotation) nextRelay(now time.Time, want int, failed, due bool) int {
+	n := len(m.addrs) - 1
+	noAlternative := n == 1 || (n == 2 && m.current != 0 && failed)
+	if want != 0 && want != m.current && (noAlternative || !now.Before(m.preferredAfter)) {
+		return want
+	}
+	if m.current != 0 && !failed && (want != 0 || !due) {
+		return 0
+	}
+	for range n {
+		m.cursor = 1 + m.cursor%n
+		if m.cursor != m.current && m.cursor != want {
+			return m.cursor
+		}
+	}
+	return 0
+}
+
 // Only this worker probes paths. Stagger automatic probes over one interval;
 // while both routes are usable at most one challenger is in flight.
 func (m *rotation) maintain(c *quic.Conn) {
@@ -258,11 +282,10 @@ func (m *rotation) maintain(c *quic.Conn) {
 	}()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	n := len(m.addrs) - 1
 	next, report := time.Now().Add(m.step), time.Now().Add(30*time.Second)
-	cursor := 0
 	var retryDirect, retryRelay time.Time
 	for c.Context().Err() == nil {
+		previous := m.current
 		m.refresh(c)
 		now := time.Now()
 		if !m.direct && !now.Before(retryDirect) {
@@ -270,22 +293,23 @@ func (m *rotation) maintain(c *quic.Conn) {
 				log.Printf("mpquic: direct probe: %v", err)
 			}
 			retryDirect = time.Now().Add(5 * time.Second)
+			now = time.Now()
 		}
 		want := m.preference()
 		failed := m.current != 0 && failedRoute(c, m.routes[m.current])
-		due := n > 1 && (failed || (!now.Before(next) && want == 0))
-		if n > 0 && !now.Before(retryRelay) && (m.current == 0 || (want != 0 && want != m.current) || due) {
-			i := want
-			if i == 0 || i == m.current {
-				cursor = 1 + cursor%n
-				if cursor == m.current {
-					cursor = 1 + cursor%n
-				}
-				i = cursor
-			}
-			err := m.probe(c, i)
-			if err != nil {
+		if want != 0 && want == previous && (failed || m.current != previous) {
+			m.preferredAfter = now.Add(preferredBackoff)
+		}
+		var i int
+		if !now.Before(retryRelay) {
+			i = m.nextRelay(now, want, failed, !now.Before(next))
+		}
+		if i != 0 {
+			if err := m.probe(c, i); err != nil {
 				log.Printf("mpquic: relay %d probe: %v", i, err)
+			}
+			if i == want && m.current != i {
+				m.preferredAfter = time.Now().Add(preferredBackoff)
 			}
 			next = now.Add(m.step)
 			retryRelay = time.Now().Add(3 * time.Second)
@@ -300,6 +324,7 @@ func (m *rotation) maintain(c *quic.Conn) {
 		case <-tick.C:
 		case <-m.wake:
 			retryRelay = time.Time{}
+			m.preferredAfter = time.Time{}
 		}
 	}
 }

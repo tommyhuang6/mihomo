@@ -36,6 +36,7 @@ type relayConn struct {
 	target, peer *net.UDPAddr
 	tx, rx       atomic.Uint64
 	lastRX       atomic.Int64
+	probeTX      atomic.Pointer[time.Time] // nil: idle; zero time: awaiting first write
 }
 
 // Forward buffer tuning but not ReadMsgUDP/WriteMsgUDP, which bypass remapping.
@@ -54,9 +55,20 @@ func (r *relayConn) SetWriteBuffer(n int) error {
 }
 
 func (r *relayConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	if armed := r.probeTX.Load(); armed != nil && armed.IsZero() {
+		now := time.Now()
+		r.probeTX.CompareAndSwap(armed, &now)
+	}
 	n, err := r.PacketConn.WriteTo(b, r.target)
 	r.tx.Add(uint64(n))
 	return n, err
+}
+
+func (r *relayConn) finishProbe() time.Duration {
+	if first := r.probeTX.Swap(nil); first != nil && !first.IsZero() {
+		return time.Since(*first)
+	}
+	return 0
 }
 
 func (r *relayConn) ReadFrom(b []byte) (int, net.Addr, error) {
@@ -179,8 +191,12 @@ func (r *route) join(c *quic.Conn, candidate bool) error {
 	}
 	ctx, cancel := context.WithTimeout(c.Context(), 6*time.Second)
 	defer cancel()
-	start := time.Now()
-	if err := p.Probe(ctx); err != nil {
+	// Probe may queue behind the previous path's retirement (3 PTOs).
+	// Keep the overall deadline but only score time since the first send.
+	r.relay.probeTX.Store(new(time.Time))
+	err = p.Probe(ctx)
+	rtt := r.relay.finishProbe()
+	if err != nil {
 		p.Close()
 		return err
 	}
@@ -189,6 +205,6 @@ func (r *route) join(c *quic.Conn, candidate bool) error {
 		p.Close()
 		return errors.New("mpquic: missing validated path ID")
 	}
-	r.id, r.rtt = id, time.Since(start)
+	r.id, r.rtt = id, rtt
 	return nil
 }

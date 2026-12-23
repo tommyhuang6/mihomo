@@ -1,4 +1,4 @@
-//go:build with_mpbbr
+//go:build with_mpbbr && go1.21
 
 // Package mpccbridge installs Mihomo's BBR sender for the opt-in MPQUIC
 // transport. Each path owns its own sampler, pacing budget and RTT source.
@@ -37,6 +37,9 @@ func (rttView) SetMaxAckDelay(time.Duration)           {}
 func (rttView) SetInitialRTT(time.Duration)            {}
 
 type sender struct {
+	guard  queueGuard
+	policy queuePolicy
+	id     quic.PathID
 	congestion.CongestionControlEx
 	rtt   rttView
 	mtu   congestion.ByteCount
@@ -44,8 +47,8 @@ type sender struct {
 	lost  []congestion.LostPacketInfo
 }
 
-func newSender(_ uint64, mtu int64, rtt quic.CCRTTStats) quic.MultipathCC {
-	s := &sender{rtt: rttView{rtt}, mtu: congestion.ByteCount(mtu)}
+func newSender(id uint64, mtu int64, rtt quic.CCRTTStats) quic.MultipathCC {
+	s := &sender{id: quic.PathID(id), rtt: rttView{rtt}, mtu: congestion.ByteCount(mtu)}
 	s.reset(32) // Same initial window as Mihomo TUIC and the transport's CUBIC.
 	return s
 }
@@ -55,6 +58,7 @@ func (s *sender) reset(packets congestion.ByteCount) {
 	cc.SetRTTStatsProvider(s.rtt)
 	cc.SetMaxDatagramSize(s.mtu) // Also initialize the pacer's MTU.
 	s.CongestionControlEx = cc
+	s.guard = queueGuard{}
 }
 
 func (s *sender) OnPersistentCongestion() {
@@ -82,14 +86,27 @@ func (s *sender) HasPacingBudget(now time.Time) bool {
 }
 
 func (s *sender) CanSend(inFlight int64) bool {
-	return s.CongestionControlEx.CanSend(congestion.ByteCount(inFlight))
+	return (s.guard.limit == 0 || inFlight < s.guard.limit) && s.CongestionControlEx.CanSend(congestion.ByteCount(inFlight))
 }
 
 func (s *sender) GetCongestionWindow() int64 {
-	return int64(s.CongestionControlEx.GetCongestionWindow())
+	w := int64(s.CongestionControlEx.GetCongestionWindow())
+	if s.guard.limit > 0 {
+		return min(w, s.guard.limit)
+	}
+	return w
 }
 
 func (s *sender) OnPacketSent(t time.Time, prior, number, size int64, retransmittable bool) {
+	// The transport does not charge ACK-only packets to flight. The TUIC
+	// sender otherwise consumes pacing budget even for non-eliciting ACKs,
+	// which can delay reverse-direction window updates during a download.
+	if !retransmittable {
+		return
+	}
+	if prior == 0 && s.guard.limit > 0 && !t.Before(s.guard.until) {
+		s.guard = queueGuard{}
+	}
 	s.CongestionControlEx.OnPacketSent(monotime.FromTime(t), congestion.ByteCount(prior),
 		congestion.PacketNumber(number), congestion.ByteCount(size), retransmittable)
 }
@@ -98,6 +115,7 @@ func (s *sender) OnCongestionEventEx(prior int64, t time.Time, acked, lost []qui
 	if len(acked) == 0 && len(lost) == 0 {
 		return // TUIC's sampler needs at least one packet number for cleanup.
 	}
+	s.guard.observe(t, prior, int64(s.mtu), s.rtt, acked, s.policy, s.id)
 	at := monotime.FromTime(t)
 	// The transport serializes path callbacks. Reuse these slices across ACKs.
 	s.acked, s.lost = s.acked[:0], s.lost[:0]

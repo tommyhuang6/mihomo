@@ -66,3 +66,21 @@ func TestLossAndWindowReset(t *testing.T) {
 		t.Fatal("MTU reduction did not reset the sender")
 	}
 }
+
+func TestACKsDoNotConsumeDataPacing(t *testing.T) {
+	const mtu = 1200
+	s := newSender(0, mtu, testRTT(80*time.Millisecond))
+	now := time.Now()
+	for i := int64(0); i < 500; i++ {
+		s.OnPacketSent(now, 0, i, 80, false)
+	}
+	if !s.HasPacingBudget(now) || !s.TimeUntilSend(0).IsZero() {
+		t.Fatal("pure ACKs exhausted the reverse data budget")
+	}
+	window := s.GetCongestionWindow()
+	s.OnPacketSent(now, 0, 500, mtu, true)
+	s.OnCongestionEventEx(mtu, now.Add(80*time.Millisecond), []quic.CCPacket{{Number: 500, Bytes: mtu}}, nil)
+	if s.GetCongestionWindow() <= window {
+		t.Fatal("data after ACK-only packet number gap not acknowledged")
+	}
+}

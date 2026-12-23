@@ -50,6 +50,8 @@ func TestStatusHTTP(t *testing.T) {
 		{"POST", "/api/benchmark", key, "", "{}", 403},
 		{"POST", "/api/benchmark", key, origin, `{"bytes":123}`, 400},
 		{"POST", "/api/benchmark", key, origin, `{"session":1}`, 409},
+		{"POST", "/api/benchmark", key, origin, `{"session":1,"upload":true,"sizeMiB":8}`, 409},
+		{"POST", "/api/benchmark", key, origin, `{"session":1,"sizeMiB":16}`, 400},
 		{"POST", "/api/prefer", key, origin, `{"endpoint":"example.net"}`, 400},
 		{"POST", "/api/prefer", key, origin, `{}{}`, 400},
 		{"POST", "/api/prefer", key, origin, `{"session":1,"candidate":0}`, 409},
@@ -69,6 +71,9 @@ func TestStatusHTTP(t *testing.T) {
 				t.Error("invalid idle status")
 			}
 		}
+	}
+	if b.probeWait(time.Now()) != 0 || !b.last.IsZero() {
+		t.Fatal("rejected request started the probe cooldown")
 	}
 	r := httptest.NewRequest("GET", "http://example.net:9123/api/status", nil)
 	r.Header.Set("Authorization", key)
@@ -166,5 +171,65 @@ func TestStatusProbeCommand(t *testing.T) {
 		if (err == nil) != tc.ok || (tc.ok && c.Upload != tc.upload) {
 			t.Errorf("body %s: unexpected command or error %v", tc.body, err)
 		}
+	}
+}
+
+func TestStatusBenchmarkSize(t *testing.T) {
+	for _, tc := range []struct {
+		body   string
+		size   int
+		upload bool
+	}{
+		{`{"session":1}`, 1, false},
+		{`{"session":1,"upload":true}`, 1, true},
+		{`{"sizeMiB":1,"session":1}`, 1, false},
+		{`{"session":1,"sizeMiB":4,"upload":true}`, 4, true},
+		{`{"session":1,"upload":false,"sizeMiB":8}`, 8, false},
+	} {
+		cmd, err := readStatusCommand(strings.NewReader(tc.body), false)
+		if err != nil || cmd.SizeMiB != tc.size || cmd.Upload != tc.upload || cmd.SizeMiB<<20 > benchLimit {
+			t.Fatalf("%s: unexpected result %+v, err=%v", tc.body, cmd, err)
+		}
+	}
+	for _, bad := range []string{`null`, `true`, `"4"`, `0`, `-1`, `2`, `5`, `9`, `[1]`, `1.0`, `8e0`, `1,"sizeMiB":4`, `1,"sizeMiB":null`, `1,"SizeMiB":8`, `18446744073709551617`} {
+		body := `{"session":1,"sizeMiB":` + bad + "}"
+		if _, err := readStatusCommand(strings.NewReader(body), false); err == nil {
+			t.Errorf("accepted invalid size: %s", body)
+		}
+	}
+	if _, err := readStatusCommand(strings.NewReader(`{"session":1,"candidate":0,"sizeMiB":1}`), true); err == nil {
+		t.Fatal("accepted probe size on preference request")
+	}
+}
+
+func TestStatusConcurrentProbes(t *testing.T) {
+	b := new(statusBoard)
+	now := time.Now()
+	if b.probeWait(now) != 0 {
+		t.Fatal("idle board must not charge cooldown")
+	}
+	var wg sync.WaitGroup
+	results := make(chan bool, 8)
+	for i := 0; i < cap(results); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- b.beginProbe(now)
+		}()
+	}
+	wg.Wait()
+	close(results)
+	started := 0
+	for ok := range results {
+		if ok {
+			started++
+		}
+	}
+	if started != 1 || b.probeWait(now) != 30 || b.probeWait(now.Add(30*time.Second)) == 0 {
+		t.Fatal("duplicate requests must share one slot and timer")
+	}
+	b.running = false
+	if b.probeWait(now.Add(29500*time.Millisecond)) != 1 || b.probeWait(now.Add(30*time.Second)) != 0 {
+		t.Fatal("invalid countdown")
 	}
 }
