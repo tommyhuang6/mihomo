@@ -55,6 +55,7 @@ const (
 	ZeroTier
 	EasyTier
 	GostRelay
+	MPQUIC
 )
 
 const (
@@ -212,6 +213,8 @@ func (at AdapterType) String() string {
 		return "Trojan"
 	case Hysteria:
 		return "Hysteria"
+	case MPQUIC:
+		return "MPQUIC"
 	case Hysteria2:
 		return "Hysteria2"
 	case WireGuard:

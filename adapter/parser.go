@@ -83,6 +83,11 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 			break
 		}
 		proxy, err = outbound.NewTrojan(*trojanOption)
+	case "mpquic":
+		mpOption := &outbound.MPQUICOption{BasicOption: basicOption}
+		if err = decoder.Decode(mapping, mpOption); err == nil {
+			proxy, err = outbound.NewMPQUIC(*mpOption)
+		}
 	case "hysteria":
 		hyOption := &outbound.HysteriaOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, hyOption)
