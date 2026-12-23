@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -15,7 +14,6 @@ import (
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/http"
 )
@@ -161,6 +159,27 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 	return json.Marshal(mapping)
 }
 
+type healthSampleTimeout struct{}
+
+// WithHealthCheckTimeout gives provider checks an independent warm-up phase.
+// The caller still owns cancellation and any stricter deadline. Explicit API
+// deadlines passed straight to URLTest remain hard end-to-end limits.
+func WithHealthCheckTimeout(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if UnifiedDelay.Load() && timeout > 0 {
+		warmup := warmupBudget(timeout)
+		parent = context.WithValue(parent, healthSampleTimeout{}, timeout)
+		timeout += warmup
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
+func warmupBudget(timeout time.Duration) time.Duration {
+	if timeout < 6*time.Second {
+		return 6 * time.Second
+	}
+	return timeout
+}
+
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
@@ -199,7 +218,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	}()
 
-	unifiedDelay := UnifiedDelay.Load()
+	sample, staged := ctx.Value(healthSampleTimeout{}).(time.Duration)
+	unifiedDelay := staged || UnifiedDelay.Load()
+	first := ctx
+	if staged {
+		var cancel context.CancelFunc
+		first, cancel = context.WithTimeout(ctx, warmupBudget(sample))
+		defer cancel()
+	}
 
 	addr, err := urlToMetadata(url)
 	if err != nil {
@@ -207,7 +233,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 
 	start := time.Now()
-	instance, err := p.DialContext(ctx, &addr)
+	instance, err := p.DialContext(first, &addr)
 	if err != nil {
 		return
 	}
@@ -219,15 +245,20 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	if err != nil {
 		return
 	}
-	req = req.WithContext(ctx)
+	req = req.WithContext(first)
 
 	tlsConfig, err := ca.GetTLSConfig(ca.Option{})
 	if err != nil {
 		return
 	}
 
+	var handedOut atomic.Bool
 	transport := &http.Transport{
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			// Never count a redial (or hand out the same closed socket) as a warm sample.
+			if unifiedDelay && handedOut.Swap(true) {
+				return nil, fmt.Errorf("unified delay: connection not reusable")
+			}
 			return instance, nil
 		},
 		// from http.DefaultTransport
@@ -257,23 +288,25 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	_ = resp.Body.Close()
 
 	if unifiedDelay {
-		second := time.Now()
-		var ignoredErr error
-		var secondResp *http.Response
-		secondResp, ignoredErr = client.Do(req)
-		if ignoredErr == nil {
-			resp = secondResp
-			_ = resp.Body.Close()
-			start = second
-		} else {
-			if strings.HasPrefix(url, "http://") {
-				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
-				log.Warnln("It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.")
-			}
+		if resp.Close {
+			return 0, fmt.Errorf("unified delay: connection closed after warm-up")
 		}
+		if staged {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, sample)
+			defer cancel()
+		}
+		start = time.Now()
+		resp, err = client.Do(req.WithContext(ctx))
+		if err != nil {
+			return 0, fmt.Errorf("unified delay: second HEAD: %w", err)
+		}
+		_ = resp.Body.Close()
 	}
-
 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
+	if unifiedDelay && !satisfied {
+		return 0, fmt.Errorf("unified delay: unexpected second HEAD status %d", resp.StatusCode)
+	}
 	t = uint16(time.Since(start) / time.Millisecond)
 	if t == 0 {
 		// a zero delay means a failed test to callers, so report a test
