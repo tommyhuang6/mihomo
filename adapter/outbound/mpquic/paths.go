@@ -5,8 +5,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"log"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
@@ -15,7 +15,7 @@ import (
 
 // Config is shared by the opt-in client and server only.
 func Config() *quic.Config {
-	return &quic.Config{
+	cfg := &quic.Config{
 		EnableDatagrams:            true,
 		DisablePathMTUDiscovery:    true,
 		InitialPacketSize:          1200,
@@ -24,6 +24,8 @@ func Config() *quic.Config {
 		MaxPaths:                   3,
 		MultipathControllerFactory: NewScheduler,
 	}
+	ConfigureCC(cfg)
+	return cfg
 }
 
 // Each local relay forwards to the same QUIC listener. AddPath targets the
@@ -33,6 +35,22 @@ type relayConn struct {
 	net.PacketConn
 	target, peer *net.UDPAddr
 	tx, rx       atomic.Uint64
+	lastRX       atomic.Int64
+}
+
+// Forward buffer tuning but not ReadMsgUDP/WriteMsgUDP, which bypass remapping.
+func (r *relayConn) SetReadBuffer(n int) error {
+	if pc, ok := r.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+		return pc.SetReadBuffer(n)
+	}
+	return errors.ErrUnsupported
+}
+
+func (r *relayConn) SetWriteBuffer(n int) error {
+	if pc, ok := r.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+		return pc.SetWriteBuffer(n)
+	}
+	return errors.ErrUnsupported
 }
 
 func (r *relayConn) WriteTo(b []byte, _ net.Addr) (int, error) {
@@ -48,6 +66,9 @@ func (r *relayConn) ReadFrom(b []byte) (int, net.Addr, error) {
 			return 0, nil, err
 		}
 		if addr, ok := from.(*net.UDPAddr); ok && addr.AddrPort() == r.target.AddrPort() {
+			if n > 0 {
+				r.lastRX.Store(time.Now().UnixNano())
+			}
 			r.rx.Add(uint64(n))
 			return n, r.peer, nil
 		}
@@ -55,21 +76,20 @@ func (r *relayConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func relayAddress(addr string) (*net.UDPAddr, error) {
-	a, err := net.ResolveUDPAddr("udp4", addr)
-	if err != nil {
-		return nil, err
+	// Never invoke DNS on a configuration value. Both endpoints must be
+	// numeric loopback relays and are not arbitrary UDP destinations.
+	a, err := netip.ParseAddrPort(addr)
+	if err != nil || !a.Addr().Is4() || !a.Addr().IsLoopback() || a.Port() == 0 {
+		return nil, errors.New("mpquic: expected local IPv4 UDP relay with nonzero port")
 	}
-	if !a.IP.IsLoopback() || a.Port == 0 {
-		return nil, errors.New("mpquic: expected local UDP relay with nonzero port")
-	}
-	a.IP = a.IP.To4()
-	return a, nil
+	return net.UDPAddrFromAddrPort(a), nil
 }
 
 type route struct {
 	relay *relayConn
 	tr    *quic.Transport
 	id    quic.PathID
+	rtt   time.Duration
 }
 
 func newRoute(target, peer *net.UDPAddr) (*route, error) {
@@ -86,41 +106,40 @@ func (r *route) close() {
 	r.relay.Close()
 }
 
-// DialPaths returns after the first handshake. A slow backup never blocks
-// opening application streams. Subsequent probes belong to the session, not
-// to the caller's dial context.
+// DialPaths retains the two-endpoint API.
 func DialPaths(ctx context.Context, tlsConfig *tls.Config, first, second string) (*quic.Conn, error) {
-	a, err := relayAddress(first)
+	var group []string
+	if second != "" {
+		group = []string{second}
+	}
+	return DialCandidates(ctx, tlsConfig, first, group, 0, 0)
+}
+
+// DialCandidates binds a single session to one direct route and a relay pool.
+// Only the first handshake blocks application streams. Path validation and
+// rotation are scoped to the session, not to the initiating request.
+func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, group []string, tolerance, interval time.Duration) (*quic.Conn, error) {
+	m, err := newRotation(first, group, tolerance, interval)
 	if err != nil {
 		return nil, err
 	}
-	addrs := []*net.UDPAddr{a}
-	if second != "" {
-		b, err := relayAddress(second)
-		if err != nil {
+	var failures error
+	for i, addr := range m.addrs {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if a.AddrPort() == b.AddrPort() {
-			return nil, errors.New("mpquic: identical local relays")
-		}
-		addrs = append(addrs, b)
-	}
-	var failures error
-	for i, addr := range addrs {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		r, err := newRoute(addr, a)
+		r, err := newRoute(addr, m.addrs[0])
 		if err != nil {
 			failures = errors.Join(failures, err)
 			continue
 		}
 		timeout := 6 * time.Second
-		if i == 0 && len(addrs) > 1 {
+		if i+1 < len(m.addrs) {
 			timeout = 2 * time.Second
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, timeout)
-		c, err := r.tr.Dial(dialCtx, a, tlsConfig, Config())
+		start := time.Now()
+		c, err := r.tr.Dial(dialCtx, m.addrs[0], tlsConfig, Config())
 		cancel()
 		if err != nil {
 			r.close()
@@ -132,24 +151,35 @@ func DialPaths(ctx context.Context, tlsConfig *tls.Config, first, second string)
 			r.close()
 			return nil, errors.New("mpquic: peer did not negotiate multipath")
 		}
-		log.Printf("mpquic: validated path 0 via local relay %d", addr.Port)
-		if len(addrs) == 1 {
-			go func() { <-c.Context().Done(); r.close() }()
-		} else {
-			go maintainPaths(c, r, addrs[1-i])
-		}
+		r.rtt = time.Since(start)
+		m.routes[i] = r
+		m.current = i
+		m.direct = i == 0
+		rotations.Store(c, m)
+		StatusSession(ctx, c)
+		m.register(c, i)
+		go m.maintain(c)
 		return c, nil
 	}
 	return nil, failures
 }
 
-func (r *route) join(c *quic.Conn) error {
+// Probe a candidate as a backup, so ordinary data is not assigned to it
+// during comparison. After the first validation, path IDs are never reused.
+func (r *route) join(c *quic.Conn, candidate bool) error {
 	p, err := c.AddPath(r.tr)
 	if err != nil {
 		return err
 	}
+	if candidate {
+		if err := p.SetStatus(quic.PathStatusBackup); err != nil {
+			p.Close()
+			return err
+		}
+	}
 	ctx, cancel := context.WithTimeout(c.Context(), 6*time.Second)
 	defer cancel()
+	start := time.Now()
 	if err := p.Probe(ctx); err != nil {
 		p.Close()
 		return err
@@ -159,69 +189,6 @@ func (r *route) join(c *quic.Conn) error {
 		p.Close()
 		return errors.New("mpquic: missing validated path ID")
 	}
-	r.id = id
-	log.Printf("mpquic: validated path %d via local relay %d", id, r.relay.target.Port)
+	r.id, r.rtt = id, time.Since(start)
 	return nil
-}
-
-// Never close a registered Transport until the session ends: it owns
-// connection IDs for the entire connection, not just the failed path.
-// The library's ACK-based failure detector handles transient stalls; probe
-// again only after abandonment or a failed initial validation.
-func maintainPaths(c *quic.Conn, first *route, other *net.UDPAddr) {
-	defer first.close()
-	second, err := newRoute(other, first.relay.peer)
-	if err != nil {
-		log.Printf("mpquic: cannot bind second socket: %v", err)
-		<-c.Context().Done()
-		return
-	}
-	defer second.close()
-	routes := [2]*route{first, second}
-	live := [2]bool{true, false}
-	tick := time.NewTicker(3 * time.Second)
-	defer tick.Stop()
-	lastLog := time.Now()
-	for c.Context().Err() == nil {
-		paths := c.Paths()
-		report := time.Since(lastLog) >= 30*time.Second
-		for i, r := range routes {
-			if live[i] && len(paths) != 0 {
-				live[i] = false
-				for _, p := range paths {
-					if p.ID == r.id && p.State != quic.PathStateAbandoned {
-						live[i] = true
-						break
-					}
-				}
-			}
-			if !live[i] {
-				err := r.join(c)
-				live[i] = err == nil
-				if err != nil && c.Context().Err() == nil {
-					log.Printf("mpquic: relay %d probe failed: %v", r.relay.target.Port, err)
-				}
-			}
-			if report {
-				log.Printf("mpquic: relay=%d path=%d registered=%v wire_tx=%d wire_rx=%d",
-					r.relay.target.Port, r.id, live[i], r.relay.tx.Load(), r.relay.rx.Load())
-			}
-		}
-		if report {
-			if stats, ok := c.MultipathController().(interface {
-				GetStatistics() map[quic.PathID]quic.PathStatistics
-			}); ok {
-				for id, p := range stats.GetStatistics() {
-					log.Printf("mpquic: path=%d srtt=%v rttvar=%v packets=%d lost=%d cwnd=%d",
-						id, p.SmoothedRTT, p.RTTVar, p.PacketsSent, p.PacketsLost, p.CongestionWindow)
-				}
-			}
-			lastLog = time.Now()
-		}
-		select {
-		case <-c.Context().Done():
-			return
-		case <-tick.C:
-		}
-	}
 }

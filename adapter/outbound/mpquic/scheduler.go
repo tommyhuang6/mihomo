@@ -2,6 +2,7 @@ package mpquic
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/qoke/mp-quic-go"
@@ -13,15 +14,22 @@ func NewScheduler() quic.MultipathController {
 }
 
 type scheduler struct {
-	mu      sync.Mutex
-	paths   map[quic.PathID]*pathMetrics
-	lastACK quic.PathID
-	ackOnly bool
+	policy   loadPolicy
+	mu       sync.Mutex
+	paths    map[quic.PathID]*pathMetrics
+	lastACK  quic.PathID
+	ackOnly  bool
+	ackRun   uint32
+	ackStart time.Time
 }
 
 type pathMetrics struct {
+	history loadHistory
 	quic.PathStatistics
-	loss float64 // recent loss fraction, not a lifetime average
+	loss   float64 // recent loss fraction, not a lifetime average
+	bw     deliveryEstimator
+	lastRX *atomic.Int64 // local UDP relay, if available
+	failed bool
 }
 
 var _ quic.MultipathObserver = (*scheduler)(nil)
@@ -32,10 +40,43 @@ func (s *scheduler) RegisterPath(info quic.PathInfo) {
 	s.paths[info.ID] = &pathMetrics{PathStatistics: quic.PathStatistics{PathID: info.ID}}
 }
 
+// The library owns path validation, loss detection and recovery. Mirror
+// health for the route manager; never initiate a probe on the QUIC run loop.
+func (s *scheduler) UpdatePathState(id quic.PathID, u quic.PathStateUpdate) {
+	if u.PotentiallyFailed == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.paths[id]; p != nil {
+		p.failed = *u.PotentiallyFailed
+	}
+}
+
+func (s *scheduler) pathFailed(id quic.PathID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.paths[id]
+	return p != nil && p.failed
+}
+
+func (s *scheduler) bindLastRx(id quic.PathID, last *atomic.Int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.paths[id]; p != nil {
+		p.lastRX = last
+	}
+}
+
 func (s *scheduler) RemovePath(id quic.PathID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.paths, id)
+	s.policy.coMovement = 0
+	for _, p := range s.paths {
+		p.history.penalty = 0
+		p.history.previousRTT = 0
+	}
 }
 
 func (s *scheduler) GetStatistics() map[quic.PathID]quic.PathStatistics {
@@ -56,10 +97,17 @@ func (s *scheduler) OnPacketSent(e quic.PathEvent) {
 	defer s.mu.Unlock()
 	s.ackOnly = !e.AckEliciting
 	if s.ackOnly {
+		if s.lastACK != e.PathID || s.ackRun == 0 {
+			s.ackRun = 0
+			s.ackStart = e.SentAt
+		}
+		s.ackRun++
 		s.lastACK = e.PathID
 		return
 	}
+	s.ackRun = 0
 	if p := s.paths[e.PathID]; p != nil {
+		p.bw.sent(e)
 		p.PacketsSent++
 		p.BytesSent += e.PacketSize
 		p.LastPacketTime = e.SentAt
@@ -76,6 +124,8 @@ func (s *scheduler) OnPacketAcked(e quic.PathEvent) {
 		}
 		p.CongestionWindow, p.BytesInFlight = e.CongestionWindow, e.BytesInFlight
 		if e.AckEliciting && !e.IsPathProbe && !e.IsPathMTUProbe {
+			s.observe(p, e)
+			p.bw.acked(e)
 			p.loss *= 31.0 / 32
 		}
 	}
@@ -93,6 +143,60 @@ func (s *scheduler) OnPacketLost(e quic.PathEvent) {
 	}
 }
 
+// Path cost is in nanoseconds. Start with propagation, variation and recent
+// loss. Blend the drain time at the observed delivery rate with a window/RTT
+// prior. A short application-limited transfer is not a capacity measurement.
+func (p *pathMetrics) cost(ctx quic.PathSelectionContext, bulk bool) float64 {
+	rtt := p.SmoothedRTT
+	if rtt <= 0 {
+		rtt = 333 * time.Millisecond
+	}
+	cost := float64(rtt)*(0.5+2*p.loss) + float64(p.RTTVar)*0.5
+	if !bulk || ctx.PathCongestion == nil {
+		return cost
+	}
+	cwnd, flight, ok := ctx.PathCongestion(p.PathID)
+	if !ok || cwnd <= 0 {
+		return cost
+	}
+	queue := float64(rtt) * float64(flight) / float64(cwnd)
+	sample := p.bw.snapshot(ctx.Now)
+	if sample.BandwidthBps > 0 && sample.Confidence > 0 {
+		// Bound the influence of a stale sample, in particular after a path
+		// recovers. Include the next datagram to distinguish two empty queues.
+		measured := float64(flight+1200) * float64(time.Second) / sample.BandwidthBps
+		weight := min(0.85, sample.Confidence)
+		queue += weight * (min(measured, 4*float64(rtt)) - queue)
+	}
+	return cost + queue + float64(rtt)*p.history.penalty
+}
+
+// Choose a stable ACK route. qoke v0.3.1 selects before packing, so AckOnly
+// isn't generally populated. Count only actual consecutive ACKs. Alternating
+// every ACK on asymmetric links makes RTT samples for a single forward path
+// oscillate between two different return delays. Pure ACKs, however, cannot
+// themselves trip the ACK-based failure detector. Escape a silent route as
+// soon as another relay is active, and periodically hedge one ACK even when
+// only the reverse direction is broken.
+func (s *scheduler) ackPath(ctx quic.PathSelectionContext, best, alt quic.PathInfo) quic.PathInfo {
+	p, q := s.paths[best.ID], s.paths[alt.ID]
+	if p == nil || q == nil || best.ID == alt.ID {
+		return best
+	}
+	if p.lastRX != nil && q.lastRX != nil && !ctx.Now.IsZero() {
+		now := ctx.Now.UnixNano()
+		grace := int64(max(40*time.Millisecond, min(2*p.SmoothedRTT, 250*time.Millisecond)))
+		if now-p.lastRX.Load() > grace && now-q.lastRX.Load() < grace {
+			return alt
+		}
+	}
+	if s.lastACK == best.ID && s.ackRun > 0 &&
+		(s.ackRun >= 16 || s.ackStart.IsZero() || ctx.Now.Sub(s.ackStart) >= 60*time.Millisecond) {
+		return alt
+	}
+	return best
+}
+
 // SelectPath only sees validated, sendable paths. QUIC filters failed and
 // backup paths, schedules PTO probes and enforces pacing and congestion limits.
 // Never wait for a preferred path when only the other one is available.
@@ -106,45 +210,29 @@ func (s *scheduler) SelectPath(ctx quic.PathSelectionContext) (quic.PathInfo, bo
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	// In-flight bytes are a pressure signal, not a file-size classifier.
-	// Keep short bursts and repairs latency-first. Under sustained load,
-	// estimate the cost of draining the flight at the window/RTT rate.
 	bulk := !ctx.AckOnly && !ctx.HasRetransmission && ctx.BytesInFlight >= 4*1200
-	// ACK-only packets can't trigger ACK-based failure detection. Rotate
-	// after an actual ACK send, not on scheduler calls (the packer may have
-	// nothing to send). v0.3.1 doesn't set ctx.AckOnly before packing.
-	if s.ackOnly && !bulk && !ctx.HasRetransmission {
-		for i, p := range ctx.Paths {
-			if p.ID == s.lastACK {
-				return ctx.Paths[(i+1)%len(ctx.Paths)], true
-			}
-		}
-	}
-	bestCost := 0.0
+	alt := best
+	var bestCost, altCost float64
 	for _, path := range ctx.Paths {
 		p := s.paths[path.ID]
 		if p == nil {
 			continue
 		}
-		rtt := p.SmoothedRTT
-		if bulk && ((rtt == 0 && p.PacketsSent == 0) ||
+		if bulk && ((p.SmoothedRTT == 0 && p.PacketsSent == 0) ||
 			(!p.LastPacketTime.IsZero() && ctx.Now.Sub(p.LastPacketTime) > 10*time.Second)) {
-			// Sample a cold route with one packet. No idle probe traffic.
+			// One packet to sample an unused route, only while under load.
 			return path, true
 		}
-		if rtt <= 0 {
-			rtt = 333 * time.Millisecond // QUIC initial RTT
-		}
-		cost := float64(rtt)*(0.5+2*p.loss) + float64(p.RTTVar)/2
-		if bulk && ctx.PathCongestion != nil {
-			if cwnd, flight, ok := ctx.PathCongestion(path.ID); ok && cwnd > 0 {
-				cost += float64(rtt) * float64(flight) / float64(cwnd)
-			}
-		}
+		cost := p.cost(ctx, bulk)
 		if bestCost == 0 || cost < bestCost {
+			alt, altCost = best, bestCost
 			best, bestCost = path, cost
+		} else if altCost == 0 || cost < altCost {
+			alt, altCost = path, cost
 		}
+	}
+	if (s.ackOnly || ctx.AckOnly) && !bulk && !ctx.HasRetransmission && altCost > 0 {
+		return s.ackPath(ctx, best, alt), true
 	}
 	return best, true
 }

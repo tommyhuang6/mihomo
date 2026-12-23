@@ -1,0 +1,311 @@
+package mpquic
+
+import (
+	"errors"
+	"log"
+	"net"
+	"sync"
+	"time"
+
+	quic "github.com/qoke/mp-quic-go"
+)
+
+// A registered Transport owns connection IDs until the whole connection
+// closes. Reuse it on subsequent probes of the same endpoint. There are at
+// most 16 transports and three concurrent paths per connection.
+var rotations sync.Map // *quic.Conn -> *rotation
+
+type rotation struct {
+	addrs           []*net.UDPAddr
+	routes          []*route
+	tolerance, step time.Duration
+	wake            chan struct{}
+
+	// One worker owns the routes and updates the public snapshot. Callers
+	// never wait on network operations while inspecting/changing preference.
+	mu                 sync.RWMutex
+	direct             bool
+	current, preferred int // indexes, 0 = no current relay / automatic choice
+}
+
+func newRotation(first string, group []string, tolerance, interval time.Duration) (*rotation, error) {
+	if len(group) > 15 {
+		return nil, errors.New("mpquic: at most 15 relay candidates")
+	}
+	if tolerance <= 0 {
+		tolerance = 25 * time.Millisecond
+	}
+	if interval <= 0 {
+		interval = 180 * time.Second
+	}
+	m := &rotation{
+		tolerance: tolerance, step: max(3*time.Second, interval/time.Duration(max(1, len(group)-1))),
+		routes: make([]*route, len(group)+1), wake: make(chan struct{}, 1),
+	}
+	seen := make(map[string]bool)
+	for _, s := range append([]string{first}, group...) {
+		a, err := relayAddress(s)
+		if err != nil {
+			return nil, err
+		}
+		if seen[a.String()] {
+			return nil, errors.New("mpquic: duplicate local relay")
+		}
+		seen[a.String()] = true
+		m.addrs = append(m.addrs, a)
+	}
+	return m, nil
+}
+
+// RelayCandidates returns the configured relays in preference-index order,
+// excluding the primary, with no references into live state.
+func RelayCandidates(c *quic.Conn) []string {
+	v, ok := rotations.Load(c)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, a := range v.(*rotation).addrs[1:] {
+		out = append(out, a.String())
+	}
+	return out
+}
+
+// RelayStatus distinguishes a requested relay from an actually validated one.
+func RelayStatus(c *quic.Conn) (primary, secondary, preferred string) {
+	v, ok := rotations.Load(c)
+	if !ok {
+		return
+	}
+	m := v.(*rotation)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.direct {
+		primary = m.addrs[0].String()
+	}
+	if m.current != 0 {
+		secondary = m.addrs[m.current].String()
+	}
+	if m.preferred != 0 {
+		preferred = m.addrs[m.preferred].String()
+	}
+	return
+}
+
+// PreferRelay is asynchronous. An unreachable requested relay never displaces
+// a working path. Pass "" to resume automatic selection.
+func PreferRelay(c *quic.Conn, endpoint string) error {
+	v, ok := rotations.Load(c)
+	if !ok || c.Context().Err() != nil {
+		return net.ErrClosed
+	}
+	m := v.(*rotation)
+	idx := 0
+	if endpoint != "" {
+		for i, a := range m.addrs[1:] {
+			if a.String() == endpoint {
+				idx = i + 1
+				break
+			}
+		}
+		if idx == 0 {
+			return errors.New("mpquic: not a configured relay")
+		}
+	}
+	m.mu.Lock()
+	m.preferred = idx
+	m.mu.Unlock()
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (m *rotation) preference() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.preferred
+}
+
+func (m *rotation) register(c *quic.Conn, i int) {
+	r := m.routes[i]
+	if s, ok := c.MultipathController().(*scheduler); ok {
+		s.bindLastRx(r.id, &r.relay.lastRX)
+	}
+	statusRoute(c, r.id, r.relay, i)
+	log.Printf("mpquic: validated path %d via local relay %d", r.id, r.relay.target.Port)
+}
+
+func activeRoute(c *quic.Conn, r *route) bool {
+	for _, p := range c.Paths() {
+		if p.ID == r.id && p.State == quic.PathStateActive {
+			return true
+		}
+	}
+	return false
+}
+
+func failedRoute(c *quic.Conn, r *route) bool {
+	s, ok := c.MultipathController().(*scheduler)
+	return ok && s.pathFailed(r.id)
+}
+
+func (m *rotation) refresh(c *quic.Conn) {
+	for _, i := range []int{0, m.current} {
+		if (i == 0 && !m.direct) || (i != 0 && i != m.current) {
+			continue
+		}
+		r := m.routes[i]
+		if !activeRoute(c, r) {
+			statusRoute(c, r.id, nil, 0)
+			m.mu.Lock()
+			if i == 0 {
+				m.direct = false
+			} else {
+				m.current = 0
+			}
+			m.mu.Unlock()
+		}
+		if m.current == 0 {
+			break
+		}
+	}
+}
+
+func (m *rotation) probe(c *quic.Conn, i int) error {
+	r := m.routes[i]
+	if r == nil {
+		var err error
+		r, err = newRoute(m.addrs[i], m.addrs[0])
+		if err != nil {
+			return err
+		}
+		m.routes[i] = r
+	}
+	replacing := i != 0 && m.current != 0
+	if err := r.join(c, replacing); err != nil {
+		return err
+	}
+	m.register(c, i)
+	if i == 0 {
+		m.mu.Lock()
+		m.direct = true
+		m.mu.Unlock()
+		return nil
+	}
+	if replacing {
+		old := m.routes[m.current]
+		want := m.preference()
+		oldRTT := old.rtt
+		if s, ok := c.MultipathController().(*scheduler); ok {
+			if t := s.GetStatistics()[old.id].SmoothedRTT; t > 0 {
+				oldRTT = t
+			}
+		}
+		// The candidate is still marked Backup. A preference may have
+		// changed while validating it, so re-check before retiring anything.
+		replace := want == i || !activeRoute(c, old) || failedRoute(c, old) ||
+			(want == 0 && oldRTT > m.tolerance && r.rtt < oldRTT-m.tolerance)
+		if !replace || failedRoute(c, r) || c.SetPathStatus(r.id, quic.PathStatusAvailable) != nil {
+			if err := c.ClosePath(r.id); err == nil || errors.Is(err, quic.ErrPathClosed) {
+				statusRoute(c, r.id, nil, 0)
+				return nil
+			}
+			// QUIC refused to remove the only remaining usable route.
+			if err := c.SetPathStatus(r.id, quic.PathStatusAvailable); err != nil {
+				return err
+			}
+		}
+		if err := c.ClosePath(old.id); err != nil && !errors.Is(err, quic.ErrPathClosed) {
+			if c.ClosePath(r.id) == nil {
+				statusRoute(c, r.id, nil, 0)
+			}
+			return err
+		}
+		statusRoute(c, old.id, nil, 0)
+	}
+	m.mu.Lock()
+	m.current = i
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *rotation) report(c *quic.Conn) {
+	for i, r := range m.routes {
+		if r == nil || !(i == 0 && m.direct || i > 0 && i == m.current) {
+			continue
+		}
+		log.Printf("mpquic: relay=%d path=%d wire_tx=%d wire_rx=%d", r.relay.target.Port, r.id, r.relay.tx.Load(), r.relay.rx.Load())
+	}
+	if s, ok := c.MultipathController().(*scheduler); ok {
+		for id, p := range s.GetStatistics() {
+			log.Printf("mpquic: path=%d srtt=%v rttvar=%v packets=%d lost=%d cwnd=%d", id, p.SmoothedRTT, p.RTTVar, p.PacketsSent, p.PacketsLost, p.CongestionWindow)
+		}
+	}
+}
+
+// Only this worker probes paths. Stagger automatic probes over one interval;
+// while both routes are usable at most one challenger is in flight.
+func (m *rotation) maintain(c *quic.Conn) {
+	defer func() {
+		rotations.Delete(c)
+		for _, r := range m.routes {
+			if r != nil {
+				r.close()
+			}
+		}
+	}()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	n := len(m.addrs) - 1
+	next, report := time.Now().Add(m.step), time.Now().Add(30*time.Second)
+	cursor := 0
+	var retryDirect, retryRelay time.Time
+	for c.Context().Err() == nil {
+		m.refresh(c)
+		now := time.Now()
+		if !m.direct && !now.Before(retryDirect) {
+			if err := m.probe(c, 0); err != nil {
+				log.Printf("mpquic: direct probe: %v", err)
+			}
+			retryDirect = time.Now().Add(5 * time.Second)
+		}
+		want := m.preference()
+		failed := m.current != 0 && failedRoute(c, m.routes[m.current])
+		due := n > 1 && (failed || (!now.Before(next) && want == 0))
+		if n > 0 && !now.Before(retryRelay) && (m.current == 0 || (want != 0 && want != m.current) || due) {
+			i := want
+			if i == 0 || i == m.current {
+				cursor = 1 + cursor%n
+				if cursor == m.current {
+					cursor = 1 + cursor%n
+				}
+				i = cursor
+			}
+			err := m.probe(c, i)
+			if err != nil {
+				log.Printf("mpquic: relay %d probe: %v", i, err)
+			}
+			next = now.Add(m.step)
+			retryRelay = time.Now().Add(3 * time.Second)
+		}
+		if !now.Before(report) {
+			m.report(c)
+			report = now.Add(30 * time.Second)
+		}
+		select {
+		case <-c.Context().Done():
+			return
+		case <-tick.C:
+		case <-m.wake:
+			retryRelay = time.Time{}
+		}
+	}
+}
+
+// ValidateRelays rejects invalid proxy configuration before opening a socket.
+func ValidateRelays(primary string, candidates []string) error {
+	_, err := newRotation(primary, candidates, 0, 0)
+	return err
+}

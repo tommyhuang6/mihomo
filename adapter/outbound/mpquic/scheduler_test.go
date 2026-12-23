@@ -1,6 +1,7 @@
 package mpquic
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,5 +97,92 @@ func TestAdaptiveSchedulerACKBlackhole(t *testing.T) {
 	s.OnPacketSent(quic.PathEvent{PathID: 1, AckEliciting: true})
 	if got, _ := s.SelectPath(ctx); got.ID != 1 {
 		t.Fatal("data transmission should restore latency-first scheduling")
+	}
+}
+
+func TestACKAffinityAndEscape(t *testing.T) {
+	s := NewScheduler().(*scheduler)
+	now := time.Unix(100, 0)
+	ctx := quic.PathSelectionContext{Now: now, Paths: []quic.PathInfo{{ID: 0}, {ID: 1}}}
+	var rx [2]atomic.Int64
+	for i, p := range ctx.Paths {
+		s.RegisterPath(p)
+		s.OnPacketAcked(quic.PathEvent{PathID: p.ID, SmoothedRTT: time.Duration(50+i*200) * time.Millisecond})
+		s.bindLastRx(p.ID, &rx[i])
+		rx[i].Store(now.UnixNano())
+	}
+	for i := 0; i < 16; i++ {
+		ctx.Now = now.Add(time.Duration(i) * time.Millisecond)
+		chosen, _ := s.SelectPath(ctx)
+		if chosen.ID != 0 {
+			t.Fatalf("alternated on healthy ACK %d", i)
+		}
+		s.OnPacketSent(quic.PathEvent{PathID: chosen.ID, SentAt: ctx.Now})
+	}
+	alt, _ := s.SelectPath(ctx)
+	if alt.ID != 1 {
+		t.Fatal("pure ACKs never sample alternate path")
+	}
+	s.OnPacketSent(quic.PathEvent{PathID: alt.ID, SentAt: ctx.Now})
+	if p, _ := s.SelectPath(ctx); p.ID != 0 {
+		t.Fatal("failed to resume low RTT path")
+	}
+	ctx.Now = now.Add(150 * time.Millisecond)
+	rx[1].Store(ctx.Now.UnixNano())
+	if p, _ := s.SelectPath(ctx); p.ID != 1 {
+		t.Fatal("stayed on silent return path")
+	}
+	rx[0].Store(ctx.Now.UnixNano())
+	if p, _ := s.SelectPath(ctx); p.ID != 0 {
+		t.Fatal("ignores recovered path")
+	}
+	s.OnPacketSent(quic.PathEvent{PathID: 0, SentAt: ctx.Now})
+	ctx.Now = ctx.Now.Add(65 * time.Millisecond)
+	if p, _ := s.SelectPath(ctx); p.ID != 1 {
+		t.Fatal("small cwnd needs time-based escape")
+	}
+}
+
+func TestDeliveryAwareQueue(t *testing.T) {
+	s := NewScheduler().(*scheduler)
+	ctx := quic.PathSelectionContext{
+		Now: time.Unix(1000, 0), Paths: []quic.PathInfo{{ID: 0}, {ID: 1}},
+		BytesInFlight:  24000,
+		PathCongestion: func(id quic.PathID) (quic.ByteCount, quic.ByteCount, bool) { return 50000, 12000, true },
+	}
+	for i, p := range ctx.Paths {
+		s.RegisterPath(p)
+		s.OnPacketAcked(quic.PathEvent{PathID: p.ID, SmoothedRTT: time.Duration(50+i*30) * time.Millisecond})
+	}
+	for range 4 {
+		s.paths[0].bw.record(ctx.Now, 80000)
+		s.paths[1].bw.record(ctx.Now, 4000000)
+	}
+	if p, _ := s.SelectPath(ctx); p.ID != 1 {
+		t.Fatal("loaded path should use faster delivery")
+	}
+	ctx.BytesInFlight = 0
+	if p, _ := s.SelectPath(ctx); p.ID != 0 {
+		t.Fatal("short bursts must still prefer latency")
+	}
+	ctx.BytesInFlight = 24000
+	ctx.Now = ctx.Now.Add(time.Minute)
+	if p, _ := s.SelectPath(ctx); p.ID != 0 {
+		t.Fatal("stale rate must not pin bulk selection")
+	}
+}
+
+func TestMirrorPathFailure(t *testing.T) {
+	s := NewScheduler().(*scheduler)
+	s.RegisterPath(quic.PathInfo{ID: 1})
+	for _, failed := range []bool{true, false, true} {
+		s.UpdatePathState(1, quic.PathStateUpdate{PotentiallyFailed: &failed})
+		if s.pathFailed(1) != failed {
+			t.Fatal("failure state not propagated")
+		}
+	}
+	s.RemovePath(1)
+	if s.pathFailed(1) {
+		t.Fatal("stale failure state retained")
 	}
 }

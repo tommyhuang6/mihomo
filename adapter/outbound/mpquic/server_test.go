@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"io"
 	"net/netip"
 	"testing"
 	"time"
@@ -25,6 +26,34 @@ func TestPublic(t *testing.T) {
 func TestRequireClientCA(t *testing.T) {
 	if Serve(context.Background(), "127.0.0.1:0", &tls.Config{}) == nil {
 		t.Fatal("accepted missing CA")
+	}
+}
+
+func TestDrainRefresh(t *testing.T) {
+	count := 0
+	w := &drainWriter{Writer: io.Discard, refresh: func() { count++ }}
+	w.Write([]byte("before FIN"))
+	if count != 0 {
+		t.Fatal("full duplex copy should have no drain deadline")
+	}
+	w.arm()
+	w.Write([]byte("after FIN"))
+	w.Write(nil)
+	w.Write([]byte("still transferring"))
+	if count != 3 {
+		t.Fatalf("expected initial deadline + two refreshes, got %d", count)
+	}
+}
+
+func TestNumericUDPTarget(t *testing.T) {
+	for _, target := range []string{"example.org:53", "127.0.0.1:80", "[::ffff:10.0.0.1]:9", "1.1.1.1:0", "[2606:4700:4700::1111%eth0]:53"} {
+		if _, err := parseUDPTarget(target); err == nil {
+			t.Errorf("accepted unsupported UDP target %s", target)
+		}
+	}
+	addr, err := parseUDPTarget("[::ffff:1.1.1.1]:53")
+	if err != nil || addr.String() != "1.1.1.1:53" {
+		t.Fatalf("unexpected UDP target %v, %v", addr, err)
 	}
 }
 
@@ -72,9 +101,15 @@ func TestLimits(t *testing.T) {
 	for i := 0; i <= maxPending; i++ {
 		p[3] = byte(i)
 		_, _, _, err := a.Push(p)
-		if (err != nil) != (i == maxPending) {
+		if err != nil || len(a.pending) > maxPending {
 			t.Fatal("unexpected buffering limit")
 		}
+		if i == 0 {
+			a.pending[0].until = time.Now().Add(fragmentTTL / 2)
+		}
+	}
+	if len(a.pending) != maxPending || a.pending[0] != nil || a.pending[maxPending] == nil {
+		t.Fatal("oldest incomplete packet must yield to a new packet")
 	}
 	for _, item := range a.pending {
 		item.until = time.Now().Add(-time.Second)

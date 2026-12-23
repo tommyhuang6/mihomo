@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>MPQUIC · 路径监控</title>
+<style>
+:root{color-scheme:dark;--mint:#62e2bd;--blue:#83b6ff;--gray:#a3b2c4;--line:#273543;--alert:#ffbd7f}
+*{box-sizing:border-box}
+body{margin:0;background:#0b1016;color:#eef5fb;font:14px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(100%,820px);margin:auto;padding:20px 16px 48px}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{margin:4px 0 20px}
+h1,h2,p{margin:0}
+h1{font-size:20px;letter-spacing:.02em}
+h1::before{content:"";display:inline-block;width:6px;height:17px;background:var(--mint);box-shadow:9px 0 var(--blue);margin:0 19px 0 3px;transform:skew(-16deg)}
+h2{font-size:15px;font-weight:600}
+small,label,.note,footer{color:var(--gray);font-size:12px}
+section,article{border:1px solid var(--line);border-radius:17px;background:#131c26;padding:16px;margin-bottom:12px}
+#live{background:linear-gradient(115deg,#132a2c,#14212e);border-color:#294445}
+#state{font-size:12px;border-radius:1em;padding:4px 10px;color:var(--gray);background:#1b2632}
+#state.ok{color:var(--mint);background:#14332f}
+#state.error,.error{color:var(--alert)}
+#rates,#paths,.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#rates{margin:14px 0}
+#rates b{display:block;white-space:nowrap;font-size:clamp(19px,5.6vw,30px);font-weight:600}
+#rates b:first-letter{letter-spacing:0}
+.mint,#down{color:var(--mint)}
+#up{color:var(--blue)}
+#paths{grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));margin-bottom:12px}
+#paths:empty{display:none}
+article{margin:0}
+.bar{height:5px;margin:10px 0 12px;background:#243344;border-radius:6px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+article{--accent:var(--mint)}
+article.relay{--accent:var(--blue)}
+article h2{color:var(--accent)}
+h2,#selection{overflow-wrap:anywhere;min-width:0}
+.share,#time{flex:none}
+#selection{text-align:right}
+#probe,#probeUp{flex:1}
+
+.pair b{display:block;margin:2px 0;font-size:17px;font-weight:600}
+svg{width:100%;height:33px;display:block;border-bottom:1px solid var(--line);margin-bottom:10px}
+polyline{fill:none;stroke:var(--accent);stroke-width:2;vector-effect:non-scaling-stroke}
+.loss{stroke:var(--alert)}
+.detail{display:block;margin-top:6px}
+button,select,input{font:inherit;padding:9px 13px;min-height:44px;border-radius:11px;border:1px solid #354756;background:#182532;color:inherit;min-width:0}
+button{cursor:pointer;color:var(--mint);font-weight:600}
+button:disabled,select:disabled{opacity:.5;cursor:default}
+select,input{flex:1;width:100%}
+input{font-size:16px}
+.tools{margin-top:10px}
+.note:not(:empty){margin-top:8px}
+#login p{margin:6px 0 12px}
+#warning:not(:empty){margin:0 0 12px}
+footer{line-height:1.7}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<header><h1>MPQUIC</h1><span id="state">尚未连接</span></header>
+<p id="warning" class="error" role="alert"></p>
+<section id="login" hidden>
+<h2>连接本机内核</h2>
+<p class="note">请输入状态令牌。令牌仅在当前页面内存中使用。</p>
+<form class="row" autocomplete="off"><input id="token" type="password" placeholder="状态令牌" aria-label="状态令牌" autocomplete="off" required maxlength="128"><button>连接</button></form>
+</section>
+<div id="panel" hidden>
+<section id="live">
+<div class="row"><h2 id="title">等待会话</h2><small id="time"></small></div>
+<div id="rates">
+<div><small>↓ 有效下载</small><b id="down">—</b><small id="downTotal"></small></div>
+<div><small>↑ 有效上传</small><b id="up">—</b><small id="upTotal"></small></div>
+</div>
+<p class="note" id="summary"></p>
+</section>
+<div id="paths"></div>
+<section>
+<div class="row"><h2>本次会话的中继偏好</h2><small id="selection"></small></div>
+<div class="row tools"><select id="choice" aria-label="中继偏好"></select><button id="apply">应用</button></div>
+<p class="note" id="result" role="status"></p>
+</section>
+<section>
+<div class="row"><h2>主动探测</h2><small>每次 1 MiB · 间隔 30 秒</small></div>
+<div class="row tools"><button id="probe">↓ 测下载</button><button id="probeUp">↑ 测上传</button></div>
+<p class="note" id="cooldown"></p>
+<p class="note" id="speed" role="status"></p>
+</section>
+<footer>前台每 2 秒更新。中继编号为本地候选列表的顺序，不代表订阅原编号；会话结束恢复自动。路径占比按当前各路径累计收发字节计算，包含协议开销和重传。趋势显示最近采样的往返延迟与本端发送丢包率，分别缩放。带宽估计仅代表上行，不等于下载速度。</footer>
+</div>
+</main>
+<template id="card">
+<article>
+<div class="row"><h2></h2><small class="share"></small></div>
+<div class="bar"><i></i></div>
+<div class="pair">
+<div><small>往返延迟</small><b class="rtt"></b><svg viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true"><polyline/></svg></div>
+<div><small>区间丢包</small><b class="percent"></b><svg viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true"><polyline class="loss"/></svg></div>
+</div>
+<small class="detail wire"></small><small class="detail link"></small><small class="detail estimate"></small>
+</article>
+</template>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let token=location.hash.slice(1);
+history.replaceState(null,'',location.pathname);
+let current=null,lastAt=0,historyByPath=new Map(),busy=false,applying=false,probing=false,nextProbe=0;
+
+const number=n=>n.toFixed(n<10?2:1);
+function bytes(n){
+  let unit=0;
+  while(n>=1024 && unit<4){unit++;n/=1024}
+  return number(n)+' '+['B','KiB','MiB','GiB','TiB'][unit]
+}
+const rate=n=>Number.isFinite(n)&&n>=0?bytes(n)+'/s':'—';
+const latency=n=>n>0?n.toFixed(1)+' ms':'—';
+function state(text,kind=''){
+  $('state').textContent=text;
+  $('state').className=kind
+}
+function login(msg=''){
+  token='';current=null;historyByPath.clear();
+  $('warning').textContent=msg;
+  $('login').hidden=false;$('panel').hidden=true;
+  state('待授权')
+}
+async function api(path,data){
+  const headers={Authorization:'Bearer '+token};
+  const opt={headers,cache:'no-store',credentials:'omit',redirect:'error'};
+  if(data){
+    opt.method='POST';headers['Content-Type']='application/json';opt.body=JSON.stringify(data)
+  }
+  const ctrl=new AbortController();
+  opt.signal=ctrl.signal;
+  const id=setTimeout(()=>ctrl.abort(),path==='benchmark'?45000:6000);
+  try{
+    const r=await fetch('/api/'+path,opt);
+    if(r.status===401||r.status===403){login('未获授权，请核对状态令牌。');throw Error('未获授权')}
+    if(!r.ok)throw Error(({409:'会话已切换，请重试',429:'探测过于频繁，稍后再试',501:'当前协议不支持探测',503:'没有可用会话'})[r.status]||'请求失败 · '+r.status);
+    if(path==='prefer')return;
+    return await r.json()
+  }finally{clearTimeout(id)}
+}
+function spark(line,values){
+  const top=Math.max(...values,1);
+  line.setAttribute('points',values.map((n,i)=>[(30-values.length+i)*4,31-n/top*28].join(',')).join(' '))
+}
+function draw(d){
+  const relay=i=>i?(d.names?.[i-1]||'候选 '+String(i).padStart(2,'0')):'直连';
+  const now=performance.now(),same=current&&current.session===d.session,dt=(now-lastAt)/1000;
+  if(!same){
+    historyByPath.clear();$('result').textContent='';$('speed').textContent=''
+  }
+  const paths=d.paths||[],active=paths.filter(p=>p.active);
+  state(!d.session?'空闲':active.length+' 路活跃',d.session?'ok':'');
+  $('title').textContent=!d.session?'等待会话':active.map(p=>relay(p.candidate)).join(' + ')||'路径验证中';
+  $('time').textContent=new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  for(const dir of ['down','up']){
+    $(dir).textContent=same&&dt>0&&dt<8&&d.session?rate((d[dir]-current[dir])/dt):'—';
+    $(dir+'Total').textContent=d.session?'累计 '+bytes(d[dir]):''
+  }
+  $('summary').textContent=d.session?'按应用流量计量，不含隧道开销。':'在 Clash 中手动选择 MPQUIC，并发起网络请求。';
+  const total=paths.reduce((n,p)=>n+p.rx+p.tx,0);
+  $('paths').replaceChildren();
+  for(const id of historyByPath.keys())if(!paths.some(p=>p.id===id))historyByPath.delete(id);
+  for(const p of paths){
+    const el=$('card').content.firstElementChild.cloneNode(true);
+    const set=(q,t)=>el.querySelector(q).textContent=t;
+    const share=total?(p.rx+p.tx)*100/total:0;
+    if(p.candidate)el.classList.add('relay');
+    set('h2',relay(p.candidate)+(p.active?'':' · 未激活'));
+    set('.share','流量占比 '+share.toFixed(1)+'%');
+    el.querySelector('i').style.width=share+'%';
+    const h=historyByPath.get(p.id)||{rtt:[],loss:[]};
+    const sent=p.sent-h.sent;
+    const loss=sent>0&&p.lost-h.lost<=sent?Math.max(0,p.lost-h.lost)*100/sent:null;
+    set('.rtt',latency(p.rtt));set('.percent',loss===null?'—':loss.toFixed(1)+'%');
+    h.rtt.push(p.rtt);h.loss.push(loss??0);
+    h.rtt=h.rtt.slice(-30);h.loss=h.loss.slice(-30);
+    spark(el.querySelector('polyline'),h.rtt);spark(el.querySelector('.loss'),h.loss);
+    h.sent=p.sent;h.lost=p.lost;historyByPath.set(p.id,h);
+    set('.wire','↓ '+bytes(p.rx)+'　↑ '+bytes(p.tx)+'　抖动 '+latency(p.jitter));
+    set('.link','上行交付 '+rate(p.delivery)+(p.limited?' · 发送需求不足':''));
+    set('.estimate',p.estimate>0?'估计带宽 '+rate(p.estimate)+' · 置信度 '+Math.round(p.confidence*100)+'%':'带宽样本不足');
+    $('paths').append(el)
+  }
+  $('selection').textContent=d.selected?'当前 '+relay(d.selected):'暂无中继';
+  const choice=$('choice');
+  if(!same||choice.length!==d.candidates+1||current.preferred!==d.preferred){
+    choice.replaceChildren(new Option('自动优选','0'));
+    for(let i=1;i<=d.candidates;i++){
+      const option=document.createElement('option');
+      option.textContent=relay(i);option.value=String(i);choice.add(option)
+    }
+    choice.value=String(d.preferred||0)
+  }
+  current=d;lastAt=now;controls()
+}
+function controls(){
+  const on=!!current?.session,wait=Math.ceil((nextProbe-Date.now())/1000);
+  $('choice').disabled=$('apply').disabled=!on||!current.candidates||applying;
+  $('probe').disabled=$('probeUp').disabled=!on||current.canProbe===false||probing||wait>0;
+  $('cooldown').textContent=!on?'':current.canProbe===false?'当前协议不支持主动探测':probing?'探测中…':wait>0?'下一次探测：'+wait+' 秒':''
+}
+async function poll(){
+  if(!token||document.hidden||busy)return;
+  busy=true;
+  try{
+    const data=await api('status');
+    $('warning').textContent='';$('login').hidden=true;$('panel').hidden=false;draw(data)
+  }catch(e){
+    if(token){state('连接中断','error');$('warning').textContent='未能更新，请检查本机服务。';current=null;controls()}
+  }finally{busy=false}
+}
+$('login').querySelector('form').onsubmit=e=>{
+  e.preventDefault();token=$('token').value.trim();$('token').value='';
+  if(/^[A-Za-z0-9_-]{32,128}$/.test(token))poll();else login("令牌格式无效，请重新输入。")
+};
+$('apply').onclick=async()=>{
+  if(!current?.session||applying)return;
+  const session=current.session;applying=true;controls();
+  try{
+    await api('prefer',{session,candidate:Number($('choice').value)});
+    if(current?.session===session)$('result').textContent='已提交，等待路径验证。';poll()
+  }catch(e){if(current?.session===session)$('result').textContent=e.message}finally{applying=false;controls()}
+};
+async function probe(upload){
+  if(!current?.session||current.canProbe===false||probing||Date.now()<nextProbe)return;
+  const session=current.session;
+  probing=true;nextProbe=Date.now()+30000;controls();$('speed').textContent='';
+  try{
+    const res=await api('benchmark',upload?{session,upload:true}:{session});
+    if(current?.session===session)$('speed').textContent=(upload?'上传':'下载')+'平均速率 '+rate(res.bytes/res.seconds)+' · '+Number(res.seconds).toFixed(2)+' 秒'
+  }catch(e){if(current?.session===session)$('speed').textContent=e.message}finally{probing=false;controls()}
+}
+$('probe').onclick=()=>probe(false);
+$('probeUp').onclick=()=>probe(true);
+document.addEventListener('visibilitychange',poll);
+setInterval(poll,2000);setInterval(()=>{if(!document.hidden)controls()},1000);
+if(token&&/^[A-Za-z0-9_-]{32,128}$/.test(token))poll();else login(token?"令牌格式无效，请重新输入。":"")
+</script>
+</body>
+</html>

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/qoke/mp-quic-go"
@@ -128,6 +129,27 @@ func Serve(ctx context.Context, addr string, tlsConfig *tls.Config) error {
 	}
 }
 
+// The opposite copy goroutine arms this only after its half closes. Keep a
+// stalled half bounded without truncating a download two minutes after FIN.
+type drainWriter struct {
+	io.Writer
+	armed   atomic.Bool
+	refresh func()
+}
+
+func (w *drainWriter) arm() {
+	w.armed.Store(true)
+	w.refresh()
+}
+
+func (w *drainWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n > 0 && w.armed.Load() {
+		w.refresh()
+	}
+	return n, err
+}
+
 func serveTCP(ctx context.Context, s *quic.Stream) {
 	defer s.CancelRead(0)
 	defer s.Close()
@@ -144,46 +166,78 @@ func serveTCP(ctx context.Context, s *quic.Stream) {
 	if _, err := io.ReadFull(s, buf); err != nil {
 		return
 	}
+	if serveBenchmark(ctx, s, string(buf)) {
+		return
+	}
 	dst, err := dial(ctx, "tcp", string(buf))
 	if err != nil {
 		s.Write([]byte{1})
 		return
 	}
 	defer dst.Close()
-	stop := context.AfterFunc(ctx, func() { dst.Close() })
-	defer stop()
 	if _, err = s.Write([]byte{0}); err != nil {
 		return
 	}
 	s.SetDeadline(time.Time{})
+	pipeTCP(ctx, s, dst)
+}
+
+func pipeTCP(ctx context.Context, s *quic.Stream, dst net.Conn) {
+	stop := context.AfterFunc(ctx, func() { dst.Close() })
+	defer stop()
+	up := &drainWriter{Writer: dst, refresh: func() {
+		until := time.Now().Add(2 * time.Minute)
+		s.SetReadDeadline(until)
+		dst.SetWriteDeadline(until)
+	}}
+	down := &drainWriter{Writer: s, refresh: func() {
+		until := time.Now().Add(2 * time.Minute)
+		dst.SetReadDeadline(until)
+		s.SetWriteDeadline(until)
+	}}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := io.Copy(dst, s); err != nil {
+		if _, err := io.Copy(up, s); err != nil {
 			dst.Close()
 			return
 		}
-		dst.(*net.TCPConn).CloseWrite()
-		dst.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		if half, ok := dst.(interface{ CloseWrite() error }); ok {
+			half.CloseWrite()
+		}
+		down.arm()
 	}()
-	_, err = io.Copy(s, dst)
+	_, err := io.Copy(down, dst)
 	if err != nil {
 		s.CancelWrite(1)
 	} else {
 		s.Close()
 	}
-	s.SetReadDeadline(time.Now().Add(2 * time.Minute))
-	dst.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+	up.arm()
 	<-done
 }
 
 type flowKey struct {
 	id     uint32
-	target string
+	target netip.AddrPort
+}
+
+// Mihomo resolves UDP addresses before WriteTo. Never block the shared
+// DATAGRAM reader on a DNS lookup for an individual client flow.
+func parseUDPTarget(target string) (netip.AddrPort, error) {
+	ap, err := netip.ParseAddrPort(target)
+	if err != nil || ap.Port() == 0 || ap.Addr().Zone() != "" || !public(ap.Addr()) {
+		return netip.AddrPort{}, errFrame
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
 
 func serveUDP(c *quic.Conn) {
 	var a Assembler
+	serveUDPWith(c, a.Push, SendPacket)
+}
+
+func serveUDPWith(c *quic.Conn, push func([]byte) (uint32, string, []byte, error), send func(*quic.Conn, uint32, string, []byte) error) {
 	var mu sync.Mutex
 	flows := make(map[flowKey]net.Conn)
 	defer func() {
@@ -198,11 +252,15 @@ func serveUDP(c *quic.Conn) {
 		if err != nil {
 			return
 		}
-		id, t, b, err := a.Push(p)
+		id, t, b, err := push(p)
 		if err != nil || b == nil {
 			continue
 		}
-		key := flowKey{id, t}
+		ap, err := parseUDPTarget(t)
+		if err != nil {
+			continue
+		}
+		key := flowKey{id, ap}
 		mu.Lock()
 		dst, exists := flows[key]
 		full := len(flows) >= 64
@@ -211,7 +269,7 @@ func serveUDP(c *quic.Conn) {
 			if full {
 				continue
 			}
-			dst, err = dial(c.Context(), "udp", t)
+			dst, err = net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(ap))
 			if err != nil {
 				continue
 			}
@@ -232,13 +290,14 @@ func serveUDP(c *quic.Conn) {
 					if err != nil {
 						return
 					}
-					if err = SendPacket(c, k.id, d.RemoteAddr().String(), buf[:n]); err != nil {
+					if err = send(c, k.id, d.RemoteAddr().String(), buf[:n]); err != nil {
 						return
 					}
 				}
 			}(key, dst)
 		}
-		dst.SetDeadline(time.Now().Add(90 * time.Second))
+		dst.SetReadDeadline(time.Now().Add(90 * time.Second))
+		dst.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
 		if _, err = dst.Write(b); err != nil {
 			dst.Close()
 		}

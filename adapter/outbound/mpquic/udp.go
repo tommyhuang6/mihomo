@@ -14,6 +14,7 @@ import (
 // DatagramMux owns the sole DATAGRAM reader for a session. Closing one
 // PacketConn does not tear down the transport or affect sibling flows.
 type DatagramMux struct {
+	hy2   bool
 	c     *quic.Conn
 	mu    sync.Mutex
 	next  uint32
@@ -41,7 +42,11 @@ type packetFlow struct {
 }
 
 func NewDatagramMux(c *quic.Conn) *DatagramMux {
-	m := &DatagramMux{c: c, flows: make(map[uint32]*packetFlow), send: make(chan packetWrite), done: make(chan struct{})}
+	return newDatagramMux(c, false)
+}
+
+func newDatagramMux(c *quic.Conn, hy2 bool) *DatagramMux {
+	m := &DatagramMux{hy2: hy2, c: c, flows: make(map[uint32]*packetFlow), send: make(chan packetWrite), done: make(chan struct{})}
 	go m.receive()
 	go m.write()
 	return m
@@ -77,12 +82,17 @@ func (m *DatagramMux) receive() {
 		close(m.done)
 	}()
 	var a Assembler
+	push := a.Push
+	if m.hy2 {
+		var h hy2Assembler
+		push = h.Push
+	}
 	for {
 		b, err := m.c.ReceiveDatagram(m.c.Context())
 		if err != nil {
 			return
 		}
-		id, target, body, err := a.Push(b)
+		id, target, body, err := push(b)
 		if err != nil || body == nil {
 			continue
 		}
@@ -111,7 +121,15 @@ func (m *DatagramMux) write() {
 		case <-m.done:
 			return
 		case req := <-m.send:
-			req.result <- sendFragments(m.c.SendDatagram, nextMessage.Add(1), req.buf)
+			if m.hy2 {
+				id, addr, body, err := DecodePacket(req.buf)
+				if err == nil {
+					err = sendHY2(m.c.SendDatagram, nextMessage.Add(1), id, addr, body)
+				}
+				req.result <- err
+			} else {
+				req.result <- sendFragments(m.c.SendDatagram, nextMessage.Add(1), req.buf)
+			}
 		}
 	}
 }

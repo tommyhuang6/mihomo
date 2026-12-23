@@ -17,11 +17,34 @@ files, certificates, runtime configuration or binaries.
 go work init . ./adapter/outbound/mpquic
 go work edit -go=1.26.0
 (cd adapter/outbound/mpquic && go vet ./... && go test -v -count=3 ./...)
-CGO_ENABLED=0 go build -trimpath -o mp-server ./adapter/outbound/mpquic/cmd/mp-server
+CGO_ENABLED=0 go build -tags with_mpquic -trimpath -o mp-server ./cmd/mp-server
 CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath -tags with_mpquic -o mihomo-mp .
 # Unmodified dependency selection and no MPQUIC support in the regular build:
 GOWORK=off go build -o mihomo-stock .
 ```
+
+For the optional BBR and bounded small opening-frame redundancy **on both
+peers**, start with the workspace above and use this specific fork revision.
+The upstream v0.3.1 tag alone is sufficient for the ordinary MP build but does
+not have these hooks. This still does not change congestion control for any
+normal Mihomo proxy.
+
+```sh
+git clone https://github.com/tommyhuang6/mp-quic-go ../mp-quic-go
+git -C ../mp-quic-go checkout --detach 63aed685d5e36b8c6d80704e4249b84a12b539f3
+go work use ../mp-quic-go
+tags=with_mpquic,with_mpbbr
+go test -tags "$tags" ./adapter/outbound/mpccbridge
+CGO_ENABLED=0 go build -trimpath -tags "$tags" -o mp-server ./cmd/mp-server
+CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath -tags "$tags" -o mihomo-mp .
+```
+
+As an alternative to the native ALPN, an experimental mode uses HTTP/3
+authentication, HY2 TCP framing and UDP fragmentation in a **multipath-only**
+session. Supply a separate `-hy2-password-file` at its own server port and
+`hy2-password-file` on the client. Use independent random secrets (32+ bytes).
+Both peers still require mTLS and multipath. This is not a drop-in replacement
+for an unmodified Hysteria client, server, obfuscation or port hopping.
 
 The two endpoints require a dedicated private trust bundle (or the exact
 self-signed peer leaf), separate client/server certificates with the appropriate
@@ -84,6 +107,34 @@ connections; no transparent migration between the old HY2 protocol and MP.
 The tagged binary may also be used as a single core with both tunnels and the
 new outbound, without the extra SOCKS hop.
 
+## Relay pool and local status
+
+The old `secondary` remains valid. Alternatively replace it with a list of
+1–15 different numeric local UDP endpoints; each must also have its own
+tunnel in the VPN core. Never list the same endpoint as the primary.
+
+```yaml
+    candidates: ['127.0.0.1:19863', '127.0.0.1:19864']
+    candidate-names: ['Hong Kong', 'Singapore'] # optional, same order
+    interval: 180   # seconds per sweep, staggered, not 15 concurrent probes
+    tolerance: 25   # ms advantage to replace a healthy current relay
+    status-address: '127.0.0.1:19891'
+    status-token-file: 'status-token'
+```
+
+The status listener is off unless configured. Generate an independent
+random 32-byte hex token in a mode-0600 file inside the client home. Open
+the loopback URL and enter that token, not a proxy password. One page per
+process. It reports local application bytes, per-path wire counters, local
+sender ACK delivery rate, estimated capacity and confidence, not remote
+download capacity. Manual 1 MiB up/down probes on the native protocol run
+only in the current authenticated session (at most one per 30s). Selecting
+a relay here requests validation before switching; it never evicts a
+working relay for an unreachable candidate. Changes last for this session.
+The new relay is probed as a backup before retiring the old one. Initial
+handshakes are sequential under a bounded dial deadline; a full sweep is
+not guaranteed during a cold-start outage.
+
 ## Scope and validation
 
 * One authenticated QUIC session carries TCP streams (2-byte big-endian
@@ -94,13 +145,17 @@ new outbound, without the extra SOCKS hop.
   available, not forced backup. A missing path can be retried; loss recovery,
   pacing, packet protection and congestion windows remain library functions.
   The session closes one minute after the last flow is released.
-* The scheduler uses RTT, RTT variation, recent loss and window pressure,
-  with a short-burst vs sustained-load heuristic. It is not a bandwidth
-  measurement, application classifier, dynamic airport-node selector or a
-  guarantee of throughput improvement. Observer ACK rotation avoids locking
-  pure downloads to a dead return route. Watch both ends for active paths,
-  different source IPs where expected, loss, RTT and actual delivered bytes.
-  Wire counters include overhead. Server logs omit addresses.
+* The scheduler prioritizes estimated latency on short traffic; once busy,
+  it uses RTT, jitter, loss, in-flight window pressure, ACK-rate confidence
+  and sustained congestion feedback. Traffic patterns are heuristics, **not**
+  application recognition. ACK route hedging prevents a silent return path
+  from stalling a download indefinitely. The optional BBR build adds one
+  independent paced sender per path and can copy a client-initiated stream's
+  small opening frame (at most 1150 bytes, 8 attempts per 200 ms per
+  connection). QUIC deduplicates stream offsets. No duplicated UDP payloads.
+* TestRelayRotationStress exercises a single stream and TCP socket through
+  30 local relay changes. TestMultipathUDPFailover verifies recovery of the
+  existing flow after a blackhole, not lossless delivery.
 * Run TestMultipathStreamFailover to blackhole each of two UDP loopback
   paths during a single authenticated stream, verify actual dropped bytes,
   continued progress and byte-exact EOF. This does not measure WAN speed.

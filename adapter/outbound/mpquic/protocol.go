@@ -146,9 +146,13 @@ func (a *Assembler) Push(b []byte) (uint32, string, []byte, error) {
 		return 0, "", nil, errFrame
 	}
 	now := time.Now()
+	var oldest uint32
+	var expiry time.Time
 	for key, item := range a.pending {
 		if !now.Before(item.until) {
 			delete(a.pending, key)
+		} else if expiry.IsZero() || item.until.Before(expiry) {
+			oldest, expiry = key, item.until
 		}
 	}
 	if n == 1 {
@@ -160,7 +164,9 @@ func (a *Assembler) Push(b []byte) (uint32, string, []byte, error) {
 	item := a.pending[id]
 	if item == nil {
 		if len(a.pending) >= maxPending {
-			return 0, "", nil, errFrame
+			// A lost fragment must not stall all new datagrams until the
+			// five-second timer expires. Bound memory by evicting oldest.
+			delete(a.pending, oldest)
 		}
 		item = &partial{parts: make([][]byte, n), until: now.Add(fragmentTTL)}
 		a.pending[id] = item

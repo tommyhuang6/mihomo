@@ -1,0 +1,170 @@
+package mpquic
+
+import (
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	quic "github.com/qoke/mp-quic-go"
+)
+
+func TestStatusExplicitOnly(t *testing.T) {
+	stop, err := StartStatus("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	token := strings.Repeat("a", 43)
+	for _, addr := range []string{"0.0.0.0:9000", "localhost:9000", "[::1]:9000", "127.0.0.1:0", ":1234"} {
+		if stop, err := StartStatus(addr, token); err == nil {
+			stop()
+			t.Fatalf("permitted %s", addr)
+		}
+	}
+	for _, token := range []string{"", "weak", token + "#", "Bearer " + token} {
+		if stop, err := StartStatus("127.0.0.1:9123", token); err == nil {
+			stop()
+			t.Fatal("bad token permitted")
+		}
+	}
+}
+
+func TestStatusHTTP(t *testing.T) {
+	const host = "127.0.0.1:9123"
+	const origin = "http://" + host
+	const key = "Bearer 0123456789ABCDEF0123456789ABCDEF"
+	b := &statusBoard{host: host, auth: key}
+	for _, tc := range []struct {
+		method, path, auth, origin, body string
+		want                             int
+	}{
+		{"GET", "/", "", "", "", 200},
+		{"GET", "/api/status", "", "", "", 401},
+		{"GET", "/api/status?token=x", key, "", "", 403},
+		{"GET", "/api/status", key, "https://example.net", "", 403},
+		{"GET", "/api/status", key, "", "", 200},
+		{"GET", "/api/benchmark", key, origin, "", 404},
+		{"POST", "/api/benchmark", key, "", "{}", 403},
+		{"POST", "/api/benchmark", key, origin, `{"bytes":123}`, 400},
+		{"POST", "/api/benchmark", key, origin, `{"session":1}`, 409},
+		{"POST", "/api/prefer", key, origin, `{"endpoint":"example.net"}`, 400},
+		{"POST", "/api/prefer", key, origin, `{}{}`, 400},
+		{"POST", "/api/prefer", key, origin, `{"session":1,"candidate":0}`, 409},
+	} {
+		req := httptest.NewRequest(tc.method, origin+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", tc.auth)
+		req.Header.Set("Origin", tc.origin)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		b.ServeHTTP(rec, req)
+		if rec.Code != tc.want || rec.Header().Get("Cache-Control") != "no-store" || strings.Contains(rec.Body.String(), key[7:]) {
+			t.Errorf("%s %s: got %d, want %d, or invalid cache/auth handling", tc.method, tc.path, rec.Code, tc.want)
+		}
+		if tc.path == "/api/status" && rec.Code == 200 {
+			var s statusSnapshot
+			if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil || s.Session != 0 || s.Paths == nil {
+				t.Error("invalid idle status")
+			}
+		}
+	}
+	r := httptest.NewRequest("GET", "http://example.net:9123/api/status", nil)
+	r.Header.Set("Authorization", key)
+	rec := httptest.NewRecorder()
+	b.ServeHTTP(rec, r)
+	if rec.Code != 403 {
+		t.Error("unexpected Host allowed")
+	}
+}
+
+func TestProbeInterval(t *testing.T) {
+	b := new(statusBoard)
+	now := time.Now()
+	if !b.beginProbe(now) || b.beginProbe(now.Add(time.Minute)) {
+		t.Fatal("concurrent probe")
+	}
+	b.running = false
+	if b.beginProbe(now.Add(29*time.Second)) || !b.beginProbe(now.Add(30*time.Second)) {
+		t.Fatal("bad cooldown")
+	}
+}
+
+func TestStatusFlowIsolation(t *testing.T) {
+	b := new(statusBoard)
+	if !currentBoard.CompareAndSwap(nil, b) {
+		t.Fatal("another status board")
+	}
+	defer currentBoard.CompareAndSwap(b, nil)
+	c := new(quic.Conn)
+	other := new(quic.Conn)
+	s := &statusConn{conn: c, routes: make(map[quic.PathID]statusLink)}
+	b.active.Store(s)
+	RecordGoodput(other, 11, 17)
+	RecordGoodput(c, -1, -1)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			RecordGoodput(c, 3, 7)
+		}()
+	}
+	wg.Wait()
+	if s.up.Load() != 24 || s.down.Load() != 56 {
+		t.Error("invalid payload totals")
+	}
+	statusRoute(other, 3, new(relayConn), 7)
+	statusRoute(c, 4, new(relayConn), 9)
+	if len(s.routes) != 1 || s.routes[4].index != 9 {
+		t.Error("cross-session route")
+	}
+	statusRoute(c, 4, nil, 0)
+	if len(s.routes) != 0 {
+		t.Error("retired route was retained")
+	}
+}
+
+func TestStatusRelayNames(t *testing.T) {
+	name := "🇭🇰【亚洲】香港02丨直连"
+	maxName := strings.Repeat("港", 48)
+	names := []string{name, maxName, maxName + "超", "127.0.0.1", "[::1]:19863", "www.example.org", "<script>", "line\nbreak", "abcd_token", "localhost", "1234567890abcdef12345", "隐藏\u202e值", "\xff", "直连", "自动优选", "-----BEGIN PRIVATE KEY-----"}
+	clean := displayLabels(names, "")
+	names[0] = "overwritten"
+	if clean[0] != name || clean[1] != maxName || len(clean) != len(names) {
+		t.Fatal("valid relay display labels lost")
+	}
+	for i, v := range clean[2:] {
+		if v != "" {
+			t.Errorf("unsafe label %d was not suppressed", i+2)
+		}
+	}
+}
+
+func TestStatusProbeCommand(t *testing.T) {
+	for _, tc := range []struct {
+		body               string
+		prefer, upload, ok bool
+	}{
+		{`{"session":1}`, false, false, true},
+		{`{"session":1,"upload":false}`, false, false, true},
+		{`{"upload":true,"session":2}`, false, true, true},
+		{`{"session":1,"candidate":0}`, true, false, true},
+		{`{"session":1,"candidate":null}`, true, false, false},
+		{`{"session":1,"candidate":2,"upload":true}`, true, false, false},
+		{`{"session":1,"candidate":5}`, false, false, false},
+		{`{"session":1,"upload":true,"upload":false}`, false, false, false},
+		{`{"session":1,"upload":null}`, false, false, false},
+		{`{"session":1,"upload":"true"}`, false, false, false},
+		{`{"session":1,"session":2}`, false, false, false},
+		{`{"upload":true}`, false, false, false},
+		{`{"session":1}{}`, false, false, false},
+		{`{"session":1,"bytes":1024}`, false, false, false},
+	} {
+		c, err := readStatusCommand(strings.NewReader(tc.body), tc.prefer)
+		if (err == nil) != tc.ok || (tc.ok && c.Upload != tc.upload) {
+			t.Errorf("body %s: unexpected command or error %v", tc.body, err)
+		}
+	}
+}
