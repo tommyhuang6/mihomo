@@ -35,6 +35,20 @@ type Fallback struct {
 // BindMPQUIC is called once, before the configuration is published.
 func (f *Fallback) BindMPQUIC(t SessionTransport) {
 	f.session = t
+	// Bind only the two monitored URLs, never all health checks in the app.
+	guard := func(providers []P.ProxyProvider, url string) {
+		for _, p := range providers {
+			if g, ok := p.(interface{ GuardUnderlay(string) }); ok {
+				g.GuardUnderlay(url)
+			}
+		}
+	}
+	guard(f.Providers(), f.testUrl)
+	for _, member := range f.Proxies() {
+		if r, ok := member.Adapter().(*URLTest); ok {
+			guard(r.Providers(), r.testUrl)
+		}
+	}
 }
 
 func (f *Fallback) MPQUICEnabled() bool { return f.session != nil }

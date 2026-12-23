@@ -96,15 +96,16 @@ func newHandoverNAT(t *testing.T, dst net.Addr, epoch *atomic.Uint32) *handoverN
 }
 
 func TestMultipathNetworkHandover(t *testing.T) {
-	t.Run("direct", func(t *testing.T) { runHandover(t, false, false) })
-	t.Run("fallback", func(t *testing.T) { runHandover(t, true, false) })
+	t.Run("direct", func(t *testing.T) { runHandover(t, false, false, false) })
+	t.Run("fallback", func(t *testing.T) { runHandover(t, true, false, false) })
+	t.Run("offline", func(t *testing.T) { runHandover(t, true, false, true) })
 }
 
 func TestMultipathHandoverProbeFailure(t *testing.T) {
-	runHandover(t, false, true)
+	runHandover(t, false, true, false)
 }
 
-func runHandover(t *testing.T, backup, failedProbe bool) {
+func runHandover(t *testing.T, backup, failedProbe, outage bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -127,6 +128,10 @@ func runHandover(t *testing.T, backup, failedProbe bool) {
 		relay := newHandoverNAT(t, ln.Addr(), &epoch)
 		links = append(links, relay)
 		second = relay.addr
+	}
+	if outage {
+		ctx = WithGroupPolicy(ctx, func() (int, bool) { return 1, false })
+		defer NotifyUnderlay(true)
 	}
 	client, err := DialPaths(WithFallback(ctx), &tls.Config{
 		Certificates: []tls.Certificate{cid}, NextProtos: []string{ALPN},
@@ -236,6 +241,9 @@ func runHandover(t *testing.T, backup, failedProbe bool) {
 					t.Fatal("a failed validation displaced the working path")
 				}
 			} else {
+				if outage && step == 1 {
+					NotifyUnderlay(false)
+				}
 				epoch.Add(1) // simultaneously blackhole direct and backup, in both directions
 			}
 		}
@@ -243,6 +251,15 @@ func runHandover(t *testing.T, backup, failedProbe bool) {
 		go func() { _, err := w.Write(body); sent <- err }()
 		if step > 0 && !failedProbe {
 			wait("no actual loss before notification", func() bool { return direct.dropped.Load() > oldDrops })
+			if outage && step == 1 {
+				// Both local interfaces disappear for longer than the QUIC failure floor.
+				time.Sleep(750 * time.Millisecond)
+				for _, link := range links {
+					if b := link.latest.Load(); b == nil || b.epoch == epoch.Load() {
+						t.Fatal("rebound while offline")
+					}
+				}
+			}
 			NotifyNetworkChange()
 		}
 		got := make([]byte, len(body))

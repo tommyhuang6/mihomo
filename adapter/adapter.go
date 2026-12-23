@@ -10,6 +10,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/queue"
+	"github.com/metacubex/mihomo/common/underlay"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
@@ -186,6 +187,13 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	var satisfied bool
 
 	defer func() {
+		release, valid := underlay.BeginSample(ctx)
+		if !valid {
+			return
+		}
+		if release != nil {
+			defer release()
+		}
 		alive := err == nil
 		record := C.DelayHistory{Time: time.Now()}
 		if alive {

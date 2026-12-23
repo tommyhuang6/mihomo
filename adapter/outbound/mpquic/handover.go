@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/qoke/mp-quic-go"
@@ -17,10 +18,19 @@ const handoverPathIDs = 8
 // NotifyNetworkChange is a hint from the Android network observer, not a
 // request to change the system network. Don't block its callback on QUIC.
 // Only explicit fallback sessions opt into physical-network handover.
-func NotifyNetworkChange() {
+func NotifyNetworkChange() { NotifyUnderlay(true) }
+
+var offline atomic.Bool
+
+func (m *rotation) paused() bool { return m.policy != nil && offline.Load() }
+
+// NotifyUnderlay cancels local probes on loss. A real handover starts only
+// after the host reports an available network, even if it has the same ID.
+func NotifyUnderlay(online bool) {
+	offline.Store(!online)
 	rotations.Range(func(_, value any) bool {
 		m := value.(*rotation)
-		if m.fallback {
+		if m.fallback && (online || m.policy != nil) {
 			m.mu.Lock()
 			select {
 			case m.changed <- struct{}{}:
@@ -75,7 +85,7 @@ func (r *relayConn) rebind() error {
 // An in-progress challenger on the old network must not hold up recovery.
 func (m *rotation) validate(c *quic.Conn, r *route, backup bool, timeout time.Duration) error {
 	m.mu.Lock()
-	if len(m.changed) != 0 {
+	if m.paused() || len(m.changed) != 0 {
 		m.mu.Unlock()
 		return context.Canceled
 	}
@@ -137,15 +147,21 @@ func (m *rotation) replaceNetworkPath(c *quic.Conn, i int) error {
 }
 
 func (m *rotation) handover(c *quic.Conn) {
+	if m.paused() {
+		return
+	}
 	m.refresh(c)
 	for i, r := range m.routes {
 		m.stale[i] = r != nil
 	}
-	// Refresh the preferred path first. Don't retry a working replacement.
+	// Refresh direct first unless only a healthy relay was carrying the
+	// bound session. This changes probe order, never the replacement roles.
 	order := []int{0}
 	if m.current != 0 {
 		order = append(order, m.current)
-		if m.relayFirst {
+		direct, relay := m.routes[0], m.routes[m.current]
+		if m.policy != nil && (!m.direct || direct == nil || failedRoute(c, direct)) &&
+			relay != nil && !failedRoute(c, relay) {
 			order[0], order[1] = order[1], order[0]
 		}
 	}

@@ -160,10 +160,12 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 	m.fallback, _ = ctx.Value(fallbackKey{}).(bool)
 	if m.fallback {
 		m.policy, _ = ctx.Value(groupPolicyKey{}).(GroupPolicy)
-		m.readPolicy()
 	}
 	var failures error
 	for pos, i := range m.dialOrder() {
+		if m.paused() {
+			return nil, errors.New("mpquic: no physical network")
+		}
 		addr := m.addrs[i]
 		if err := ctx.Err(); err != nil {
 			return nil, err

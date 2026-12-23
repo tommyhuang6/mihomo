@@ -1,13 +1,9 @@
 package mpquic
 
-import (
-	"context"
-
-	quic "github.com/qoke/mp-quic-go"
-)
+import "context"
 
 // GroupPolicy returns a 1-based candidate index (0 if unavailable), and
-// whether the fallback group currently prefers the relay over direct.
+// whether to try that relay first for the initial handshake only.
 // It is called serially and must only read cached results, never dial.
 type GroupPolicy func() (relay int, preferRelay bool)
 
@@ -17,28 +13,30 @@ func WithGroupPolicy(ctx context.Context, policy GroupPolicy) context.Context {
 	return context.WithValue(ctx, groupPolicyKey{}, policy)
 }
 
-func (m *rotation) readPolicy() bool {
+// Retain the relay choice but never store the fallback group's HTTP result
+// as a path role. Only dialOrder consumes the second return value.
+func (m *rotation) readPolicy() (changed, dialRelayFirst bool) {
 	if m.policy == nil {
-		return false
+		return false, false
 	}
 	i, prefer := m.policy()
 	if i < 1 || i >= len(m.addrs) {
-		// No known target: retain the validated spare, not a stale
-		// instruction to prefer it over a recovered direct path.
+		// No known target: retain the validated spare.
 		i, prefer = 0, false
 	}
-	changed := m.choice != i
-	m.choice, m.relayFirst = i, prefer
-	return changed
+	changed = m.choice != i
+	m.choice = i
+	return changed, prefer
 }
 
 // Place the two group choices first without renumbering the candidates.
 func (m *rotation) dialOrder() []int {
+	_, relayFirst := m.readPolicy()
 	order := make([]int, 0, len(m.addrs))
 	order = append(order, 0)
 	if m.choice != 0 {
 		order = append(order, m.choice)
-		if m.relayFirst {
+		if relayFirst {
 			order[0], order[1] = order[1], order[0]
 		}
 	}
@@ -50,40 +48,9 @@ func (m *rotation) dialOrder() []int {
 	return order
 }
 
+// Candidate zero is direct, even when QUIC path zero is a relay. Native
+// QUIC uses a backup when no healthy primary exists and switches back on
+// recovery without the rotation worker rewriting either role.
 func (m *rotation) backup(i int) bool {
-	return m.fallback && ((i != 0) != m.relayFirst)
-}
-
-// Only the worker changes roles. Promote before demoting and keep the
-// transport's own failure detector in charge while a route is unreachable.
-func (m *rotation) reconcile(c *quic.Conn) {
-	if m.policy == nil || !m.direct || m.current == 0 {
-		return
-	}
-	main, spare := m.routes[0], m.routes[m.current]
-	if m.relayFirst {
-		main, spare = spare, main
-	}
-	if failedRoute(c, main) {
-		return
-	}
-	var usable, promote, demote bool
-	for _, p := range c.Paths() {
-		if p.State != quic.PathStateActive {
-			continue
-		}
-		switch p.ID {
-		case main.id:
-			usable = p.PeerStatus != quic.PathStatusBackup
-			promote = p.Status == quic.PathStatusBackup
-		case spare.id:
-			demote = p.Status != quic.PathStatusBackup
-		}
-	}
-	if !usable || (promote && c.SetPathStatus(main.id, quic.PathStatusAvailable) != nil) {
-		return
-	}
-	if demote {
-		_ = c.SetPathStatus(spare.id, quic.PathStatusBackup)
-	}
+	return m.fallback && i != 0
 }

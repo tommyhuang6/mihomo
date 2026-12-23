@@ -174,14 +174,22 @@ Keep it a separate option on the outer manual selector. All paths must
 reach the same MP listener. Existing HY2 health checks are policy hints,
 not proof that the separate MP service works on the selected route.
 
-The worker samples the real groups on dial and during maintenance (normally
-once per second). This touches lazy providers but does not run another URL
+Only the initial handshake order uses the cached fallback result. Once
+connected, direct is the primary whenever healthy. Even path 0 is marked
+Backup if it was established through a relay. HTTP failures cannot demote a
+working direct path; QUIC itself handles loss and restoration.
+
+The worker reads the URL-test choice during maintenance (normally once per
+second). This touches lazy providers but does not run another URL
 test or repeat a parallel relay sweep. Group caches, tolerance, health-check
 intervals and manual choices still apply. An explicit local MP relay choice
 overrides the URL-test candidate until cleared, not the decision about when
 to use a relay. A new route must validate before replacing a working one.
 The transport can rescue a stream on another route while group results lag.
-After a relay fails, one immediate attempt bypasses ordinary probe pacing;
+On Android, confirmed underlay loss pauses bound session probes and guarded
+health checks, not QUIC's idle deadline. Reconnection revalidates mappings
+and refreshes active provider checks. Measurements that straddle the network
+change are discarded. After a relay fails, one immediate attempt bypasses ordinary probe pacing;
 failed candidates still back off. Group-linked sessions with at least two
 relay candidates request a 1s idle QUIC keepalive instead of 10s. This can
 increase idle radio activity. Neither interval is a recovery deadline.

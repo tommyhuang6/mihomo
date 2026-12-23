@@ -9,6 +9,7 @@ import (
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/singledo"
+	"github.com/metacubex/mihomo/common/underlay"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -40,13 +41,37 @@ type HealthCheck struct {
 	lastTouch      atomic.TypedValue[time.Time]
 	singleDo       *singledo.Single[struct{}]
 	timeout        time.Duration
+	guarded        map[string]bool // immutable once the configuration is published
+	epoch          *underlay.Epoch
+}
+
+// GuardUnderlay opts in only the provider URLs monitored by a bound MP group.
+func (bp *baseProvider) GuardUnderlay(url string) {
+	hc := bp.healthCheck
+	if hc.guarded == nil {
+		hc.guarded = make(map[string]bool)
+		hc.epoch = underlay.Current()
+	}
+	hc.guarded[strings.TrimSpace(url)] = true
 }
 
 func (hc *HealthCheck) process() {
 	ticker := time.NewTicker(hc.interval)
+	var changed <-chan struct{}
+	if hc.guarded != nil {
+		changed = underlay.Current().Done()
+	}
 	go hc.check()
 	for {
 		select {
+		case <-changed:
+			network := underlay.Current()
+			changed = network.Done()
+			// Refresh active providers on a new network. Keep their normal ticker
+			// and lazy policy; no checks are sent when the underlay disappears.
+			if network.Online && (!hc.lazy || time.Since(hc.lastTouch.Load()) < hc.interval) {
+				go hc.check()
+			}
 		case <-ticker.C:
 			lastTouch := hc.lastTouch.Load()
 			since := time.Since(lastTouch)
@@ -63,6 +88,8 @@ func (hc *HealthCheck) process() {
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
 	hc.proxies = proxies
 }
 
@@ -122,11 +149,22 @@ func (hc *HealthCheck) touch() {
 }
 
 func (hc *HealthCheck) check() {
-	if len(hc.proxies) == 0 {
+	hc.mu.Lock()
+	proxies := hc.proxies
+	if hc.guarded != nil {
+		if epoch := underlay.Current(); epoch != hc.epoch {
+			hc.epoch = epoch
+			// Never join a check started on an old network, or reuse its cache.
+			hc.singleDo = singledo.NewSingle[struct{}](time.Second)
+		}
+	}
+	epoch, single := hc.epoch, hc.singleDo
+	hc.mu.Unlock()
+	if len(proxies) == 0 || hc.ctx.Err() != nil {
 		return
 	}
 
-	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
+	_, _, _ = single.Do(func() (struct{}, error) {
 		id := utils.NewUUIDV4().String()
 		log.Debugln("Start New Health Checking {%s}", id)
 		b := new(errgroup.Group)
@@ -134,12 +172,12 @@ func (hc *HealthCheck) check() {
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option)
+		hc.execute(b, hc.url, id, option, proxies, epoch)
 
 		// execute extra health check
 		if len(hc.extra) != 0 {
 			for url, option := range hc.extra {
-				hc.execute(b, url, id, option)
+				hc.execute(b, url, id, option, proxies, epoch)
 			}
 		}
 		_ = b.Wait()
@@ -148,7 +186,7 @@ func (hc *HealthCheck) check() {
 	})
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, proxies []C.Proxy, epoch *underlay.Epoch) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -169,7 +207,11 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		}
 	}
 
-	for _, proxy := range hc.proxies {
+	guarded := hc.guarded[url]
+	if guarded && (!epoch.Online || epoch.Err() != nil) {
+		return
+	}
+	for _, proxy := range proxies {
 		// skip proxies that do not require health check
 		if filterReg != nil {
 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
@@ -179,7 +221,16 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 
 		p := proxy
 		b.Go(func() error {
-			ctx, cancel := adapter.WithHealthCheckTimeout(hc.ctx, hc.timeout)
+			parent := hc.ctx
+			if guarded {
+				if epoch.Err() != nil {
+					return nil
+				}
+				var stop context.CancelFunc
+				parent, stop = epoch.Guard(parent)
+				defer stop()
+			}
+			ctx, cancel := adapter.WithHealthCheckTimeout(parent, hc.timeout)
 			defer cancel()
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
 			_, _ = p.URLTest(ctx, url, expectedStatus)

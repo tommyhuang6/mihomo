@@ -30,8 +30,7 @@ type rotation struct {
 	cursor          int
 	fallback        bool
 	policy          GroupPolicy
-	choice          int  // latest group result, distinct from a user's preference
-	relayFirst      bool // maintained by the single path worker
+	choice          int // latest group result, distinct from a user's preference
 
 	// One worker owns the routes and updates the public snapshot. Callers
 	// never wait on network operations while inspecting/changing preference.
@@ -259,8 +258,8 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 	replacing := i != 0 && m.current != 0
 	before := r.relay.tx.Load()
 	err := m.validate(c, r, replacing || m.backup(i), 6*time.Second)
-	if errors.Is(err, context.Canceled) {
-		return err
+	if errors.Is(err, context.Canceled) || (err != nil && m.paused()) {
+		return context.Canceled
 	}
 	// Do not blame a relay for a local path-ID shortage. A validated
 	// candidate is healthy even when it loses the latency comparison.
@@ -427,6 +426,15 @@ func (m *rotation) maintain(c *quic.Conn) {
 	next, report := time.Now().Add(m.step), time.Now().Add(30*time.Second)
 	var retryDirect, retryRelay time.Time
 	for c.Context().Err() == nil {
+		if m.paused() {
+			select {
+			case <-c.Context().Done():
+				return
+			case <-m.changed:
+				m.handover(c)
+				continue
+			}
+		}
 		select {
 		case <-m.changed:
 			m.handover(c)
@@ -435,15 +443,26 @@ func (m *rotation) maintain(c *quic.Conn) {
 		}
 		previous := m.current
 		m.refresh(c)
-		if m.readPolicy() {
+		if changed, _ := m.readPolicy(); changed {
 			retryRelay = time.Time{}
 		}
-		m.reconcile(c) // don't delay a role change behind a slow probe
 		now := time.Now()
 		failed := m.current != 0 && failedRoute(c, m.routes[m.current])
 		urgent := m.relayFailureEdge(previous, failed)
-		if !urgent && !m.direct && !now.Before(retryDirect) {
-			if err := m.probe(c, 0); err != nil {
+		// A failed handover may leave the old address active but unreachable.
+		// Revalidate on a fresh socket; never rebind the still registered path.
+		staleDirect := m.policy != nil && m.direct && m.stale[0] && failedRoute(c, m.routes[0])
+		if !urgent && (!m.direct || staleDirect) && !now.Before(retryDirect) {
+			var err error
+			if staleDirect {
+				err = m.replaceNetworkPath(c, 0)
+			} else {
+				err = m.probe(c, 0)
+			}
+			if errors.Is(err, context.Canceled) {
+				continue
+			}
+			if err != nil {
 				log.Printf("mpquic: direct probe: %v", err)
 			}
 			retryDirect = time.Now().Add(5 * time.Second)
@@ -452,6 +471,9 @@ func (m *rotation) maintain(c *quic.Conn) {
 			urgent = m.relayFailureEdge(previous, failed)
 		}
 		want := m.preference()
+		if m.paused() {
+			continue
+		}
 		if want != 0 && want == previous && (failed || m.current != previous) {
 			m.holdPreferred(want, now)
 		}
@@ -464,10 +486,12 @@ func (m *rotation) maintain(c *quic.Conn) {
 			i = m.nextRelay(now, want, failed, due)
 		}
 		if i != 0 {
-			if err := m.probe(c, i); err != nil {
+			if err := m.probe(c, i); errors.Is(err, context.Canceled) {
+				continue
+			} else if err != nil {
 				log.Printf("mpquic: relay %d probe: %v", i, err)
 			}
-			if i == want && m.current != i {
+			if i == want && m.current != i && !m.paused() {
 				m.holdPreferred(i, time.Now())
 			}
 			next = now.Add(m.step)
@@ -476,7 +500,6 @@ func (m *rotation) maintain(c *quic.Conn) {
 				retryRelay = time.Time{}
 			}
 		}
-		m.reconcile(c)
 		if !now.Before(report) {
 			m.report(c)
 			report = now.Add(30 * time.Second)

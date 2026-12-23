@@ -13,8 +13,8 @@ import (
 	quic "github.com/qoke/mp-quic-go"
 )
 
-// Change only the policy: all links stay healthy, so a failure or a new dial
-// cannot explain a change of route. Path 0 may be either direct or relay B.
+// The cached Auto result may choose the handshake path, not the long-lived
+// primary. Exercise both identities of path 0 on a single download stream.
 func TestGroupPolicyKeepsStream(t *testing.T) {
 	for _, first := range []string{"direct", "relay"} {
 		t.Run(first, func(t *testing.T) {
@@ -85,26 +85,21 @@ func TestGroupPolicyKeepsStream(t *testing.T) {
 			role := func(link *localRelay, backup bool) bool {
 				for _, p := range server.Paths() {
 					if p.State != quic.PathStateActive || p.RemoteAddr.String() != link.addr ||
+						server.MultipathController().(*scheduler).pathFailed(p.ID) ||
 						(p.PeerStatus == quic.PathStatusBackup) != backup {
 						continue
 					}
 					for _, q := range client.Paths() {
-						if q.ID == p.ID && q.State == quic.PathStateActive && (q.Status == quic.PathStatusBackup) == backup {
+						if q.ID == p.ID && q.State == quic.PathStateActive && !client.MultipathController().(*scheduler).pathFailed(q.ID) &&
+							(q.Status == quic.PathStatusBackup) == backup {
 							return true
 						}
 					}
 				}
 				return false
 			}
-			chunk := func(step byte, active, spare *localRelay) {
+			download := func(step byte, active, spare *localRelay) {
 				t.Helper()
-				for !bothActive(client) || !bothActive(server) || !role(active, false) || !role(spare, true) {
-					select {
-					case <-ctx.Done():
-						t.Fatalf("step %d: client=%+v server=%+v", step, client.Paths(), server.Paths())
-					case <-time.After(10 * time.Millisecond):
-					}
-				}
 				before, other := active.down.Load(), spare.down.Load()
 				body := bytes.Repeat([]byte{step}, 96<<10)
 				got := make([]byte, len(body))
@@ -119,29 +114,48 @@ func TestGroupPolicyKeepsStream(t *testing.T) {
 				if used < uint64(len(body)) || idle > 4096 {
 					t.Fatalf("step %d: active=%d standby=%d", step, used, idle)
 				}
-				want := map[*localRelay]int{direct: 0, a: 1, b: 2}[active]
-				if got, ok := ActiveCandidate(client); !ok || got != want {
-					t.Fatalf("step %d: display reported (%d, %t), carrying path %d", step, got, ok, want)
+			}
+			onDirect := func(step byte, spare *localRelay) {
+				t.Helper()
+				for !bothActive(client) || !bothActive(server) || !role(direct, false) || !role(spare, true) {
+					select {
+					case <-ctx.Done():
+						t.Fatalf("step %d: client=%+v server=%+v", step, client.Paths(), server.Paths())
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+				download(step, direct, spare)
+				if got, ok := ActiveCandidate(client); !ok || got != 0 {
+					t.Fatalf("step %d: display reported (%d, %t), carrying path direct", step, got, ok)
 				}
 			}
 			if first == "direct" {
-				chunk(1, direct, a)
-				policy.Store(&choice{1, true})
-				chunk(2, a, direct)
+				onDirect(1, a)
+				// A false 204 failure coincides with a new relay choice. Wait
+				// for B to prove that the worker consumed the new policy.
 				policy.Store(&choice{2, true})
-			} else {
-				chunk(1, b, direct)
-				if err := PreferRelay(client, a.addr); err != nil {
-					t.Fatal(err)
-				}
-				chunk(2, a, direct)
-				if err := PreferRelay(client, ""); err != nil {
-					t.Fatal(err)
-				}
 			}
-			chunk(3, b, direct)
-			policy.Store(&choice{2, false})
-			chunk(4, direct, b)
+			// Even if B completed the handshake, direct wins once validated.
+			onDirect(2, b)
+			if err := PreferRelay(client, a.addr); err != nil {
+				t.Fatal(err)
+			}
+			onDirect(3, a)
+			if err := PreferRelay(client, ""); err != nil {
+				t.Fatal(err)
+			}
+			onDirect(4, b)
+
+			// A real outage, unlike a stale HTTP result, must move the same
+			// stream to B and back without any further policy changes.
+			before := direct.dropped.Load()
+			direct.blocked.Store(true)
+			download(5, b, direct)
+			if direct.dropped.Load() == before {
+				t.Fatal("no download data was lost on the primary")
+			}
+			direct.blocked.Store(false)
+			onDirect(6, b)
 			if err := w.Close(); err != nil {
 				t.Fatal(err)
 			}
