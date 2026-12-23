@@ -22,6 +22,7 @@ type MPQUICOption struct {
 	Name           string   `proxy:"name"`
 	Primary        string   `proxy:"primary"`
 	Secondary      string   `proxy:"secondary,omitempty"`
+	PathMode       string   `proxy:"path-mode,omitempty"`
 	Candidates     []string `proxy:"candidates,omitempty"`
 	CandidateNames []string `proxy:"candidate-names,omitempty"`
 	Tolerance      int      `proxy:"tolerance,omitempty"`
@@ -75,6 +76,9 @@ func mpSecret(file string) (string, error) {
 func NewMPQUIC(o MPQUICOption) (ProxyAdapter, error) {
 	if o.ServerName == "" || o.Primary == "" || o.Name == "" {
 		return nil, fmt.Errorf("mpquic: name, servername and primary required")
+	}
+	if o.PathMode != "" && o.PathMode != "aggregate" && o.PathMode != "fallback" {
+		return nil, fmt.Errorf("mpquic: path-mode must be aggregate or fallback")
 	}
 	for _, file := range []*string{&o.CA, &o.Cert, &o.Key} {
 		if *file == "" {
@@ -146,6 +150,9 @@ func (p *mpProxy) get(ctx context.Context) (*mpSession, error) {
 	defer cancel()
 	if p.opt.Status != "" {
 		ctx = mp.WithStatus(ctx)
+	}
+	if p.opt.PathMode == "fallback" {
+		ctx = mp.WithFallback(ctx)
 	}
 	conn, err := mp.DialCandidates(ctx, p.tls, p.opt.Primary, p.opt.Candidates, time.Duration(p.opt.Tolerance)*time.Millisecond, time.Duration(p.opt.Interval)*time.Second)
 	if err != nil {

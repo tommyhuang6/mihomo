@@ -23,6 +23,7 @@ func main() {
 	key := flag.String("key", "server.key", "server private key")
 	hy2 := flag.String("hy2-password-file", "", "use HY2 framing plus mandatory multipath and mutual TLS on a dedicated port")
 	var opts mp.ServerOptions
+	flag.BoolVar(&opts.Handover, "handover", false, "reserve extra QUIC path IDs for rapid network changes")
 	flag.UintVar(&opts.AccessMbps, "access-mbps", 0, "optional shared download capacity hint in Mbps, not a cap (dedicated client only)")
 	flag.Parse()
 	t, err := mp.Credentials(*ca, *cert, *key, "")

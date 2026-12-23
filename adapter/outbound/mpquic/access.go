@@ -59,10 +59,16 @@ func (g *accessGate) sufficient(now time.Time, p *pathMetrics) bool {
 
 // ServerOptions applies only to a dedicated experimental listener.
 // Zero values keep the regular opt-in MPQUIC behavior.
-type ServerOptions struct{ AccessMbps uint }
+type ServerOptions struct {
+	AccessMbps uint
+	Handover   bool
+}
 
 func (o ServerOptions) config() *quic.Config {
 	cfg := Config()
+	if o.Handover {
+		cfg.MaxPaths = handoverPathIDs
+	}
 	if o.AccessMbps != 0 {
 		cfg.MultipathControllerFactory = func() quic.MultipathController {
 			m := NewScheduler().(*scheduler)

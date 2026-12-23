@@ -120,6 +120,39 @@ connections; no transparent migration between the old HY2 protocol and MP.
 The tagged binary may also be used as a single core with both tunnels and the
 new outbound, without the extra SOCKS hop.
 
+## Native primary / standby and Android network changes
+
+For an **explicit** MPQUIC node, add `path-mode: fallback` next to
+`primary`. Omitting the field or using `aggregate` preserves the original
+MP behavior. This isn't a change to Mihomo's ordinary `type: fallback`
+proxy group. That group chooses an outbound when dialing, not a path
+inside an already established session.
+
+In fallback mode, QUIC signals that the relay is a backup, including when
+the handshake used it first. Validated direct service takes priority.
+The backup can still exchange protocol control traffic, and can carry data
+when the direct path is unavailable. Failed validation does not force a
+switch. This mode doesn't create a second physical network or request
+cellular data.
+
+For rapid changes, start the companion server with `-handover` (off by
+default). This and the client's fallback mode reserve eight path IDs at
+negotiation instead of three; retired IDs can remain unavailable for
+several PTOs. The reserve is finite and **not** eight data paths.
+Android hosts should call `mpquic.NotifyNetworkChange()` when a replacement
+underlying network is ready. The call is coalesced and is a no-op for
+aggregation sessions. The session worker validates new loopback UDP
+source ports to give the outer tunnel fresh NAT mappings, first direct
+then standby. It retains the QUIC session and streams, retiring old paths
+only after replacement validation. An existing upstream relay might itself
+have to reconnect. This is not transparent migration of an ordinary HY2
+or TCP socket and does not ensure uninterrupted delivery during an outage.
+
+Run `TestNativeFallback`, `TestMultipathNetworkHandover`, and
+`TestMultipathHandoverProbeFailure` for primary failure/recovery, simultaneous
+blackholes of previous NAT mappings, repeated replacements, and rejection
+of an unreachable new path.
+
 ## Relay pool and local status
 
 The old `secondary` remains valid. Alternatively replace it with a list of
@@ -161,8 +194,8 @@ not guaranteed during a cold-start outage.
   target length, host:port, 1-byte result then payload) and UDP DATAGRAM flows
   (bounded fragmentation). Failed application requests are never replayed.
   Losing UDP DATAGRAMs can still drop an application packet.
-* The second path joins asynchronously. Once both are validated they are
-  available, not forced backup. A missing path can be retried; loss recovery,
+* The second path joins asynchronously. In aggregate mode both validated
+  paths are available, not forced backup. A missing path can be retried; loss recovery,
   pacing, packet protection and congestion windows remain library functions.
   The session closes one minute after the last flow is released.
 * The scheduler prioritizes estimated latency on short traffic; once busy,

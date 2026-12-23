@@ -38,22 +38,26 @@ func Config() *quic.Config {
 // Embed only PacketConn: optimized UDP methods would bypass this mapping.
 type relayConn struct {
 	net.PacketConn
-	target, peer *net.UDPAddr
-	tx, rx       atomic.Uint64
-	lastRX       atomic.Int64
-	probeTX      atomic.Pointer[time.Time] // nil: idle; zero time: awaiting first write
+	rebound           atomic.Pointer[net.UDPConn]
+	readBuf, writeBuf atomic.Int64
+	target, peer      *net.UDPAddr
+	tx, rx            atomic.Uint64
+	lastRX            atomic.Int64
+	probeTX           atomic.Pointer[time.Time] // nil: idle; zero time: awaiting first write
 }
 
 // Forward buffer tuning but not ReadMsgUDP/WriteMsgUDP, which bypass remapping.
 func (r *relayConn) SetReadBuffer(n int) error {
-	if pc, ok := r.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+	r.readBuf.Store(int64(n))
+	if pc, ok := r.socket().(interface{ SetReadBuffer(int) error }); ok {
 		return pc.SetReadBuffer(n)
 	}
 	return errors.ErrUnsupported
 }
 
 func (r *relayConn) SetWriteBuffer(n int) error {
-	if pc, ok := r.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+	r.writeBuf.Store(int64(n))
+	if pc, ok := r.socket().(interface{ SetWriteBuffer(int) error }); ok {
 		return pc.SetWriteBuffer(n)
 	}
 	return errors.ErrUnsupported
@@ -64,7 +68,7 @@ func (r *relayConn) WriteTo(b []byte, _ net.Addr) (int, error) {
 		now := time.Now()
 		r.probeTX.CompareAndSwap(armed, &now)
 	}
-	n, err := r.PacketConn.WriteTo(b, r.target)
+	n, err := r.socket().WriteTo(b, r.target)
 	r.tx.Add(uint64(n))
 	return n, err
 }
@@ -78,7 +82,11 @@ func (r *relayConn) finishProbe() time.Duration {
 
 func (r *relayConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
-		n, from, err := r.PacketConn.ReadFrom(b)
+		pc := r.socket()
+		n, from, err := pc.ReadFrom(b)
+		if err != nil && r.rebound.Load() != nil && pc != r.socket() {
+			continue
+		}
 		if err != nil {
 			return 0, nil, err
 		}
@@ -123,6 +131,15 @@ func (r *route) close() {
 	r.relay.Close()
 }
 
+type fallbackKey struct{}
+
+// WithFallback requests native QUIC backup paths for all relays on this
+// dial. The default remains aggregation. The peer learns the path status
+// over the existing connection; no server configuration change is needed.
+func WithFallback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fallbackKey{}, true)
+}
+
 // DialPaths retains the two-endpoint API.
 func DialPaths(ctx context.Context, tlsConfig *tls.Config, first, second string) (*quic.Conn, error) {
 	var group []string
@@ -140,6 +157,7 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 	if err != nil {
 		return nil, err
 	}
+	m.fallback, _ = ctx.Value(fallbackKey{}).(bool)
 	var failures error
 	for i, addr := range m.addrs {
 		if err := ctx.Err(); err != nil {
@@ -156,7 +174,11 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, timeout)
 		start := time.Now()
-		c, err := r.tr.Dial(dialCtx, m.addrs[0], tlsConfig, Config())
+		cfg := Config()
+		if m.fallback {
+			cfg.MaxPaths = handoverPathIDs
+		}
+		c, err := r.tr.Dial(dialCtx, m.addrs[0], tlsConfig, cfg)
 		cancel()
 		if err != nil {
 			r.close()
@@ -167,6 +189,15 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 			c.CloseWithError(0, "multipath required")
 			r.close()
 			return nil, errors.New("mpquic: peer did not negotiate multipath")
+		}
+		// The handshake can succeed on a relay first. Path 0 then remains
+		// usable on its own, but yields when the direct path is validated.
+		if m.fallback && i != 0 {
+			if err := c.SetPathStatus(0, quic.PathStatusBackup); err != nil {
+				c.CloseWithError(0, "")
+				r.close()
+				return nil, err
+			}
 		}
 		r.rtt = time.Since(start)
 		m.routes[i] = r
@@ -181,21 +212,19 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 	return nil, failures
 }
 
-// Probe a candidate as a backup, so ordinary data is not assigned to it
-// during comparison. After the first validation, path IDs are never reused.
-func (r *route) join(c *quic.Conn, candidate bool) error {
+// Signal backup status before the first probe, including for the first
+// relay in fallback mode. Path IDs are never reused.
+func (r *route) join(ctx context.Context, c *quic.Conn, backup bool) error {
 	p, err := c.AddPath(r.tr)
 	if err != nil {
 		return err
 	}
-	if candidate {
+	if backup {
 		if err := p.SetStatus(quic.PathStatusBackup); err != nil {
 			p.Close()
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(c.Context(), 6*time.Second)
-	defer cancel()
 	// Probe may queue behind the previous path's retirement (3 PTOs).
 	// Keep the overall deadline but only score time since the first send.
 	r.relay.probeTX.Store(new(time.Time))

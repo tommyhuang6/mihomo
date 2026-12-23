@@ -1,6 +1,7 @@
 package mpquic
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net"
@@ -12,15 +13,20 @@ import (
 
 // A registered Transport owns connection IDs until the whole connection
 // closes. Reuse it on subsequent probes of the same endpoint. There are at
-// most 16 transports and three concurrent paths per connection.
+// most 16 transports (plus one reusable spare per endpoint in fallback mode) and three concurrent paths per connection.
 var rotations sync.Map // *quic.Conn -> *rotation
 
 type rotation struct {
+	changed         chan struct{}
+	cancelProbe     context.CancelFunc // guarded by mu
+	parked          [16]*route
+	stale           [16]bool
 	addrs           []*net.UDPAddr
 	routes          []*route
 	tolerance, step time.Duration
 	wake            chan struct{}
 	cursor          int
+	fallback        bool // immutable: relays stay Backup after selection
 
 	// One worker owns the routes and updates the public snapshot. Callers
 	// never wait on network operations while inspecting/changing preference.
@@ -71,6 +77,7 @@ func newRotation(first string, group []string, tolerance, interval time.Duration
 		interval = 180 * time.Second
 	}
 	m := &rotation{
+		changed:   make(chan struct{}, 1),
 		tolerance: tolerance, step: max(3*time.Second, interval/time.Duration(max(1, len(group)-1))),
 		routes: make([]*route, len(group)+1), wake: make(chan struct{}, 1),
 	}
@@ -214,10 +221,18 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 			return err
 		}
 		m.routes[i] = r
+	} else if m.stale[i] {
+		if err := r.relay.rebind(); err != nil {
+			return err
+		}
 	}
+	m.stale[i] = false
 	replacing := i != 0 && m.current != 0
 	before := r.relay.tx.Load()
-	err := r.join(c, replacing)
+	err := m.validate(c, r, replacing || (m.fallback && i != 0), 6*time.Second)
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
 	// Do not blame a relay for a local path-ID shortage. A validated
 	// candidate is healthy even when it loses the latency comparison.
 	if i != 0 && (err == nil || (c.Context().Err() == nil && r.relay.tx.Load() != before)) {
@@ -246,13 +261,17 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 		// changed while validating it, so re-check before retiring anything.
 		replace := want == i || !activeRoute(c, old) || failedRoute(c, old) ||
 			(want == 0 && r.rtt > 0 && oldRTT > m.tolerance && r.rtt < oldRTT-m.tolerance)
-		if !replace || failedRoute(c, r) || c.SetPathStatus(r.id, quic.PathStatusAvailable) != nil {
+		status := quic.PathStatusAvailable
+		if m.fallback {
+			status = quic.PathStatusBackup
+		}
+		if !replace || failedRoute(c, r) || c.SetPathStatus(r.id, status) != nil {
 			if err := c.ClosePath(r.id); err == nil || errors.Is(err, quic.ErrPathClosed) {
 				statusRoute(c, r.id, nil, 0)
 				return nil
 			}
 			// QUIC refused to remove the only remaining usable route.
-			if err := c.SetPathStatus(r.id, quic.PathStatusAvailable); err != nil {
+			if err := c.SetPathStatus(r.id, status); err != nil {
 				return err
 			}
 		}
@@ -362,6 +381,11 @@ func (m *rotation) nextRelay(now time.Time, want int, failed, due bool) int {
 func (m *rotation) maintain(c *quic.Conn) {
 	defer func() {
 		rotations.Delete(c)
+		for _, r := range m.parked {
+			if r != nil {
+				r.close()
+			}
+		}
 		for _, r := range m.routes {
 			if r != nil {
 				r.close()
@@ -373,6 +397,12 @@ func (m *rotation) maintain(c *quic.Conn) {
 	next, report := time.Now().Add(m.step), time.Now().Add(30*time.Second)
 	var retryDirect, retryRelay time.Time
 	for c.Context().Err() == nil {
+		select {
+		case <-m.changed:
+			m.handover(c)
+			continue
+		default:
+		}
 		previous := m.current
 		m.refresh(c)
 		now := time.Now()
@@ -390,7 +420,11 @@ func (m *rotation) maintain(c *quic.Conn) {
 		}
 		var i int
 		if !now.Before(retryRelay) {
-			i = m.nextRelay(now, want, failed, !now.Before(next))
+			// If all paths are backups, QUIC may use them all. Do not
+			// introduce a second healthy relay just to measure it during
+			// an outage. Manual requests and failure recovery still run.
+			due := !now.Before(next) && (!m.fallback || (m.direct && !failedRoute(c, m.routes[0])))
+			i = m.nextRelay(now, want, failed, due)
 		}
 		if i != 0 {
 			if err := m.probe(c, i); err != nil {
@@ -410,6 +444,8 @@ func (m *rotation) maintain(c *quic.Conn) {
 		case <-c.Context().Done():
 			return
 		case <-tick.C:
+		case <-m.changed:
+			m.handover(c)
 		case <-m.wake:
 			retryRelay = time.Time{}
 			m.retryPreferred()
