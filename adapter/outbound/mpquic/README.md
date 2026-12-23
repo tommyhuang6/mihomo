@@ -306,3 +306,20 @@ captures traffic from a standalone helper, an outbound named DIRECT in
 that helper is not evidence that its socket used the physical interface.
 Compare the same payload sizes in alternating order, report timeouts, and
 keep server-only tests separate from external HTTPS tests.
+
+## Sharing a subscription with a legacy SOCKS5 client
+
+A top-level, loopback SOCKS5 proxy may carry an explicit `x-mpquic` map.
+Stock builds ignore that field. Builds with `with_mpquic` replace **only**
+that proxy at parse time, retaining its name and using the native options
+inside the map. Omit `name` and `type` from the map. Outer credentials and
+dialer settings are not inherited. No dictionary means no change.
+
+The optional nested `tunnels` list uses the same UDP tunnel syntax as
+the top-level list. Supply exactly one distinct loopback listener per path,
+all targeting the same numeric IP and UDP port, and use separate ports from
+legacy tunnels. These additional listeners are registered on config load,
+not on manual selection. Only the outer manual selector should list the
+node; leave Auto first. Keep keys and secrets in the client's private home.
+An invalid native configuration or missing credentials fails validation
+rather than silently routing over another transport.

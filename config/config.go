@@ -625,6 +625,11 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 }
 
 func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+	rawCfg, err := withMPQUICOverrides(rawCfg)
+	if err != nil {
+		return nil, err
+	}
+
 	config := &Config{}
 	log.Infoln("Start initial configuration in progress") //Segment finished in xxm
 	startTime := time.Now()
