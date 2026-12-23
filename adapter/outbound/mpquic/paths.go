@@ -153,7 +153,11 @@ func DialPaths(ctx context.Context, tlsConfig *tls.Config, first, second string)
 // Only the first handshake blocks application streams. Path validation and
 // rotation are scoped to the session, not to the initiating request.
 func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, group []string, tolerance, interval time.Duration) (*quic.Conn, error) {
-	m, err := newRotation(first, group, tolerance, interval)
+	var selection *PathSelection
+	if fallback, _ := ctx.Value(fallbackKey{}).(bool); fallback {
+		selection, _ = ctx.Value(selectionKey{}).(*PathSelection)
+	}
+	m, err := newSelectedRotation(first, group, tolerance, interval, selection)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +166,8 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		m.policy, _ = ctx.Value(groupPolicyKey{}).(GroupPolicy)
 	}
 	var failures error
-	for pos, i := range m.dialOrder() {
+	order := m.dialOrder()
+	for pos, i := range order {
 		if m.paused() {
 			return nil, errors.New("mpquic: no physical network")
 		}
@@ -176,7 +181,7 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 			continue
 		}
 		timeout := 6 * time.Second
-		if pos+1 < len(m.addrs) {
+		if pos+1 < len(order) {
 			timeout = 2 * time.Second
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -205,6 +210,7 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		}
 		// Even a standby can complete the handshake when the preferred
 		// route is down. A lone backup remains usable.
+		m.relayPrimary = i > 0 && m.requestedPath() == i
 		if m.backup(i) {
 			if err := c.SetPathStatus(0, quic.PathStatusBackup); err != nil {
 				c.CloseWithError(0, "")

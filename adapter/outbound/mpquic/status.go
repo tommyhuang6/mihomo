@@ -222,7 +222,7 @@ func StartStatusNamed(addr, token string, names []string) (func(), error) {
 	if addr == "" {
 		return func() {}, nil
 	}
-	if len(names) > 15 {
+	if len(names) > 16 {
 		return nil, errors.New("mpquic: too many relay names")
 	}
 	a, err := netip.ParseAddrPort(addr)

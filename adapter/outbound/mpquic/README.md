@@ -349,3 +349,22 @@ idle) and `mpquicPreferred` (policy hint). The two can differ when a
 relay does not pass transport validation. Unmarked groups and builds
 without the feature keep ordinary fallback dialing. Switching to another
 standalone outbound is not a session migration.
+
+### Opt in to a shared parent selector
+
+Set `selector-group` inside the same `x-mpquic` dictionary to the name
+of a parent `select` containing this fallback. Its mapped choices share
+the fallback's private transport: the fallback resumes direct-first
+policy, its primary prefers direct, its URL-test group follows the
+winner, and candidate names prefer their corresponding relay. Optionally
+add one `manual-tunnels` entry in the same format as `tunnels`, via a
+UDP-capable selector member to the same listener. This extra route is
+not an automatic candidate. Leave the original pool unchanged.
+
+A preference is not proof of reachability. New paths must validate
+before replacing a working one. A cold manual relay gets one extra
+validation attempt within the existing time budget. Health checks of
+individual members remain independent. Omit `selector-group` and
+`manual-tunnels` to restore the previous Auto-only scope. Other
+outbounds, reconnections after idle timeout and config reloads are not
+part of this migration.

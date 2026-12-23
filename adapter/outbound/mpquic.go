@@ -57,6 +57,7 @@ type mpProxy struct {
 	stopStatus func()
 	password   string
 	policy     mp.GroupPolicy
+	selection  *mp.PathSelection
 }
 
 func mpSecret(file string) (string, error) {
@@ -79,6 +80,10 @@ func mpSecret(file string) (string, error) {
 }
 
 func NewMPQUIC(o MPQUICOption) (ProxyAdapter, error) {
+	return newMPQUIC(o, 0)
+}
+
+func newMPQUIC(o MPQUICOption, automatic int) (ProxyAdapter, error) {
 	if o.ServerName == "" || o.Primary == "" || o.Name == "" {
 		return nil, fmt.Errorf("mpquic: name, servername and primary required")
 	}
@@ -107,7 +112,13 @@ func NewMPQUIC(o MPQUICOption) (ProxyAdapter, error) {
 	if o.Interval < 0 || o.Interval > 86400 || o.Tolerance < 0 || o.Tolerance > 60000 {
 		return nil, fmt.Errorf("mpquic: invalid probe interval or tolerance")
 	}
-	if err := mp.ValidateRelays(o.Primary, o.Candidates); err != nil {
+	var selection *mp.PathSelection
+	if automatic > 0 {
+		if err := mp.ValidateSelectionRelays(o.Primary, o.Candidates, automatic); err != nil {
+			return nil, err
+		}
+		selection = mp.NewPathSelection(automatic)
+	} else if err := mp.ValidateRelays(o.Primary, o.Candidates); err != nil {
 		return nil, err
 	}
 	password, err := mpSecret(o.HY2File)
@@ -129,7 +140,7 @@ func NewMPQUIC(o MPQUICOption) (ProxyAdapter, error) {
 		return nil, err
 	}
 	b := NewBase(BaseOption{Name: o.Name, Addr: o.Primary, Type: C.MPQUIC, ProviderName: o.ProviderName, UDP: true, Prefer: o.IPVersion})
-	return &mpProxy{Base: b, opt: o, tls: cfg, stopStatus: stop, password: password}, nil
+	return &mpProxy{Base: b, opt: o, selection: selection, tls: cfg, stopStatus: stop, password: password}, nil
 }
 
 // ActivePathName is display-only: it must not feed back into group selection.
@@ -173,6 +184,9 @@ func (p *mpProxy) get(ctx context.Context) (*mpSession, error) {
 	}
 	if p.policy != nil {
 		ctx = mp.WithGroupPolicy(ctx, p.policy)
+		if p.selection != nil {
+			ctx = mp.WithPathSelection(ctx, p.selection)
+		}
 	} else if p.opt.FallbackGroup != "" || p.opt.RelayGroup != "" {
 		return nil, fmt.Errorf("mpquic: unbound groups; define the node in the main proxies list")
 	}

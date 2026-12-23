@@ -9,6 +9,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/common/structure"
+	"github.com/metacubex/mihomo/common/yaml"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"golang.org/x/exp/slices"
@@ -43,6 +44,14 @@ func bindMPQUICFallbacks(cfg *RawConfig, proxies map[string]C.Proxy) ([]LC.Tunne
 				return nil, errors.New("x-mpquic requires a named fallback group")
 			}
 			owners[name] = true
+			if opts, ok := g["x-mpquic"].(map[string]any); ok {
+				if parent, ok := opts["selector-group"].(string); ok && parent != "" {
+					if owners[parent] {
+						return nil, errors.New("duplicate MPQUIC selector owner")
+					}
+					owners[parent] = true
+				}
+			}
 		}
 	}
 	if len(owners) == 0 {
@@ -59,10 +68,6 @@ func bindMPQUICFallbacks(cfg *RawConfig, proxies map[string]C.Proxy) ([]LC.Tunne
 		if err != nil {
 			return nil, err
 		}
-		listeners, err := parseMPQUICListeners(expanded)
-		if err != nil {
-			return nil, err
-		}
 		o := outbound.MPQUICOption{FallbackGroup: name, PathMode: "fallback"}
 		if err := structure.NewDecoder(structure.Option{TagName: "proxy"}).Decode(expanded, &o); err != nil {
 			return nil, fmt.Errorf("invalid x-mpquic options for %q", name)
@@ -73,6 +78,14 @@ func bindMPQUICFallbacks(cfg *RawConfig, proxies map[string]C.Proxy) ([]LC.Tunne
 		f, ok := proxies[name].Adapter().(*outboundgroup.Fallback)
 		if !ok || o.FallbackGroup != name || o.PathMode != "fallback" || o.RelayGroup == "" {
 			return nil, fmt.Errorf("x-mpquic requires its owning fallback and a relay-group for %q", name)
+		}
+		selector, automatic, err := expandSharedSelector(expanded, &o, proxies)
+		if err != nil {
+			return nil, err
+		}
+		listeners, err := parseMPQUICListeners(expanded)
+		if err != nil {
+			return nil, err
 		}
 		for _, t := range listeners {
 			for _, prior := range tunnels {
@@ -91,11 +104,81 @@ func bindMPQUICFallbacks(cfg *RawConfig, proxies map[string]C.Proxy) ([]LC.Tunne
 				}
 			}
 		}
-		transport, err := outbound.NewGroupSession(o, proxies)
+		var choices map[string]int
+		if selector != nil {
+			members := f.Proxies()
+			if len(members) != 2 {
+				return nil, errors.New("invalid MPQUIC selector fallback")
+			}
+			choices = map[string]int{name: -1, members[0].Name(): 0, o.RelayGroup: -2}
+			for i, n := range o.CandidateNames {
+				if _, dup := choices[n]; dup {
+					return nil, errors.New("ambiguous MPQUIC selector path")
+				}
+				choices[n] = i + 1
+			}
+		}
+		transport, err := outbound.NewSharedGroupSession(o, proxies, automatic)
 		if err != nil {
 			return nil, fmt.Errorf("x-mpquic group %q: %w", name, err)
 		}
 		f.BindMPQUIC(transport)
+		if selector != nil {
+			selector.BindSharedSession(transport, choices, transport.SelectPath)
+		}
 	}
 	return tunnels, nil
+}
+
+// Manual tunnels live outside the original candidate list so older Alpha
+// builds continue to see their original pool. Validate all listeners together
+// against the same loopback/interface and destination constraints.
+func expandSharedSelector(opts map[string]any, o *outbound.MPQUICOption, proxies map[string]C.Proxy) (*outboundgroup.Selector, int, error) {
+	raw, hasParent := opts["selector-group"]
+	extra, hasExtra := opts["manual-tunnels"]
+	if !hasParent && !hasExtra {
+		return nil, 0, nil
+	}
+	invalid := errors.New("invalid x-mpquic selector-group or manual-tunnels")
+	name, ok := raw.(string)
+	if !ok || name == "" || proxies[name] == nil {
+		return nil, 0, invalid
+	}
+	parent, ok := proxies[name].Adapter().(*outboundgroup.Selector)
+	automatic := len(o.Candidates)
+	if !ok || automatic == 0 || len(o.CandidateNames) != automatic {
+		return nil, 0, invalid
+	}
+	members := make(map[string]bool)
+	for _, p := range parent.Proxies() {
+		members[p.Name()] = true
+	}
+	if !members[o.Name] {
+		return nil, 0, invalid
+	}
+	if hasExtra {
+		var tunnels, manual []LC.Tunnel
+		data, err := yaml.Marshal(extra)
+		if err != nil || yaml.Unmarshal(data, &manual) != nil || len(manual) == 0 {
+			return nil, 0, invalid
+		}
+		data, err = yaml.Marshal(opts["tunnels"])
+		if err != nil || yaml.Unmarshal(data, &tunnels) != nil || len(tunnels) != automatic+1 {
+			return nil, 0, invalid
+		}
+		for _, t := range manual {
+			p := proxies[t.Proxy]
+			if !members[t.Proxy] || p == nil || !p.SupportUDP() {
+				return nil, 0, invalid
+			}
+			if _, group := p.Adapter().(outboundgroup.ProxyGroup); group {
+				return nil, 0, invalid
+			}
+			o.CandidateNames = append(o.CandidateNames, t.Proxy)
+			o.Candidates = append(o.Candidates, t.Address)
+		}
+		opts["tunnels"] = append(tunnels, manual...)
+		opts["candidates"] = o.Candidates
+	}
+	return parent, automatic, nil
 }

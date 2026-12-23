@@ -99,6 +99,7 @@ func TestMultipathNetworkHandover(t *testing.T) {
 	t.Run("direct", func(t *testing.T) { runHandover(t, false, false, false) })
 	t.Run("fallback", func(t *testing.T) { runHandover(t, true, false, false) })
 	t.Run("offline", func(t *testing.T) { runHandover(t, true, false, true) })
+	t.Run("slow-primary", func(t *testing.T) { runHandover(t, true, true, false) })
 }
 
 func TestMultipathHandoverProbeFailure(t *testing.T) {
@@ -106,6 +107,7 @@ func TestMultipathHandoverProbeFailure(t *testing.T) {
 }
 
 func runHandover(t *testing.T, backup, failedProbe, outage bool) {
+	slowPrimary := backup && failedProbe
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -129,7 +131,7 @@ func runHandover(t *testing.T, backup, failedProbe, outage bool) {
 		links = append(links, relay)
 		second = relay.addr
 	}
-	if outage {
+	if outage || slowPrimary {
 		ctx = WithGroupPolicy(ctx, func() (int, bool) { return 1, false })
 		defer NotifyUnderlay(true)
 	}
@@ -224,7 +226,7 @@ func runHandover(t *testing.T, backup, failedProbe, outage bool) {
 		start := time.Now()
 		oldDrops := direct.dropped.Load()
 		if step > 0 {
-			if failedProbe {
+			if failedProbe && !slowPrimary {
 				direct.rejectNew.Store(true)
 				NotifyNetworkChange()
 				wait("failed probe not attempted", func() bool { return direct.rejected.Load() > 0 })
@@ -241,6 +243,11 @@ func runHandover(t *testing.T, backup, failedProbe, outage bool) {
 					t.Fatal("a failed validation displaced the working path")
 				}
 			} else {
+				if slowPrimary {
+					// Neither old mapping survives. Only the new relay can
+					// validate, while the preferred route silently drops probes.
+					direct.rejectNew.Store(true)
+				}
 				if outage && step == 1 {
 					NotifyUnderlay(false)
 				}
@@ -249,7 +256,7 @@ func runHandover(t *testing.T, backup, failedProbe, outage bool) {
 		}
 		sent := make(chan error, 1)
 		go func() { _, err := w.Write(body); sent <- err }()
-		if step > 0 && !failedProbe {
+		if step > 0 && (!failedProbe || slowPrimary) {
 			wait("no actual loss before notification", func() bool { return direct.dropped.Load() > oldDrops })
 			if outage && step == 1 {
 				// Both local interfaces disappear for longer than the QUIC failure floor.
@@ -260,7 +267,19 @@ func runHandover(t *testing.T, backup, failedProbe, outage bool) {
 					}
 				}
 			}
+			notified := time.Now()
 			NotifyNetworkChange()
+			if slowPrimary {
+				wait("backup probe not sent", func() bool {
+					b := links[1].latest.Load()
+					return b != nil && b.epoch == epoch.Load()
+				})
+				delay := time.Since(notified)
+				if direct.rejected.Load() == 0 || delay > 480*time.Millisecond {
+					t.Fatalf("backup waited behind unresponsive primary: delay=%v rejected=%d", delay, direct.rejected.Load())
+				}
+				t.Logf("first backup probe after notification: %v", delay)
+			}
 		}
 		got := make([]byte, len(body))
 		if _, err = io.ReadFull(r, got); err != nil || !bytes.Equal(got, body) {
@@ -270,6 +289,15 @@ func runHandover(t *testing.T, backup, failedProbe, outage bool) {
 			t.Fatal(err)
 		}
 		elapsed := time.Since(start)
+		if slowPrimary && step > 0 {
+			if elapsed > 2*time.Second {
+				t.Fatalf("same-stream recovery too slow: %v", elapsed)
+			}
+			// The entire download succeeded with direct still blocked.
+			// Restore it and interrupt any pending retry on the old network.
+			direct.rejectNew.Store(false)
+			NotifyNetworkChange()
+		}
 		wait("path replacement", settled)
 		if _, err = r.Write([]byte{byte(step)}); err != nil {
 			t.Fatal(err)

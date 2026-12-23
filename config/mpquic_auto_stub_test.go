@@ -22,8 +22,11 @@ proxy-groups:
     type: fallback
     proxies: [DIRECT, Relay]
     x-mpquic:
+      selector-group: Oracle
+      manual-tunnels: ["udp,127.0.0.1:21863,192.0.2.2:9000,RelayA"]
       primary: "127.0.0.1:21862"
       tunnels: ["udp,127.0.0.1:21862,192.0.2.2:9000,DIRECT"]
+  - {name: Oracle, type: select, proxies: [Auto, DIRECT, Relay, RelayA]}
 `))
 	require.NoError(t, err)
 	proxies, _, err := parseProxies(raw)
@@ -34,6 +37,12 @@ proxy-groups:
 	require.Equal(t, raw.Tunnels, listeners)
 	require.Equal(t, C.Fallback, proxies["Auto"].Type())
 	require.Equal(t, "DIRECT", proxies["Auto"].Unwrap(nil, false).Name())
+	selector := proxies["Oracle"].Adapter().(interface{ Set(string) error })
+	if shared, ok := selector.(interface{ SharesMPQUIC(string, string) bool }); ok {
+		require.False(t, shared.SharesMPQUIC("Auto", "RelayA"))
+	}
+	require.NoError(t, selector.Set("RelayA"))
+	require.Equal(t, "RelayA", proxies["Oracle"].Unwrap(nil, false).Name())
 	if auto, ok := proxies["Auto"].Adapter().(interface{ MPQUICEnabled() bool }); ok {
 		require.False(t, auto.MPQUICEnabled())
 	}

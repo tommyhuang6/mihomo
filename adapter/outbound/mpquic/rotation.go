@@ -13,14 +13,16 @@ import (
 
 // A registered Transport owns connection IDs until the whole connection
 // closes. Reuse it on subsequent probes of the same endpoint. There are at
-// most 16 transports (plus one reusable spare per endpoint in fallback mode) and three concurrent paths per connection.
+// most 17 transports (one per endpoint), plus one reusable spare each.
+// Handover may briefly validate two replacements alongside two old paths.
 var rotations sync.Map // *quic.Conn -> *rotation
 
 type rotation struct {
 	changed         chan struct{}
 	cancelProbe     context.CancelFunc // guarded by mu
-	parked          [16]*route
-	stale           [16]bool
+	inProbe         bool               // guarded by mu; not a network handover
+	parked          [17]*route
+	stale           [17]bool
 	addrs           []*net.UDPAddr
 	routes          []*route
 	tolerance, step time.Duration
@@ -30,14 +32,16 @@ type rotation struct {
 	cursor          int
 	fallback        bool
 	policy          GroupPolicy
-	choice          int // latest group result, distinct from a user's preference
+	selection       *PathSelection
+	relayPrimary    bool // worker-owned, only true for a validated manual relay
+	choice          int  // latest group result, distinct from a user's preference
 
 	// One worker owns the routes and updates the public snapshot. Callers
 	// never wait on network operations while inspecting/changing preference.
 	mu                 sync.RWMutex
 	direct             bool
 	current, preferred int            // indexes, 0 = no current relay / automatic choice
-	retries            [16]relayRetry // same indexes as routes; primary is never penalized
+	retries            [17]relayRetry // same indexes as routes; primary is never penalized
 }
 
 type relayRetry struct {
@@ -71,7 +75,15 @@ func RelayBackoffs(c *quic.Conn) []RelayBackoff {
 }
 
 func newRotation(first string, group []string, tolerance, interval time.Duration) (*rotation, error) {
-	if len(group) > 15 {
+	return newSelectedRotation(first, group, tolerance, interval, nil)
+}
+
+func newSelectedRotation(first string, group []string, tolerance, interval time.Duration, selection *PathSelection) (*rotation, error) {
+	if selection != nil && selection.automatic != 0 {
+		if n := selection.automatic; n < 1 || n > 15 || len(group) < n || len(group) > n+1 {
+			return nil, errors.New("mpquic: expected up to 15 automatic relays and one optional manual relay")
+		}
+	} else if len(group) > 15 {
 		return nil, errors.New("mpquic: at most 15 relay candidates")
 	}
 	if tolerance <= 0 {
@@ -82,6 +94,7 @@ func newRotation(first string, group []string, tolerance, interval time.Duration
 	}
 	m := &rotation{
 		changed:   make(chan struct{}, 1),
+		selection: selection,
 		tolerance: tolerance, step: max(3*time.Second, interval/time.Duration(max(1, len(group)-1))),
 		routes: make([]*route, len(group)+1), wake: make(chan struct{}, 1),
 	}
@@ -166,9 +179,12 @@ func PreferRelay(c *quic.Conn, endpoint string) error {
 }
 
 func (m *rotation) preference() int {
+	if i := m.requestedPath(); i > 0 {
+		return i
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.preferred == 0 {
+	if m.preferred == 0 || m.preferred > m.automaticCount() {
 		return m.choice
 	}
 	return m.preferred
@@ -257,7 +273,20 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 	m.stale[i] = false
 	replacing := i != 0 && m.current != 0
 	before := r.relay.tx.Load()
+	m.mu.Lock()
+	m.inProbe = m.selection != nil
+	m.mu.Unlock()
 	err := m.validate(c, r, replacing || m.backup(i), 6*time.Second)
+	m.mu.Lock()
+	m.inProbe = false
+	m.mu.Unlock()
+	if err == nil && i != 0 && m.selection != nil && len(m.wake) > 0 {
+		// A successful validation raced a newer request. Do not retire
+		// the working path, or charge a failure to either candidate.
+		if closeErr := c.ClosePath(r.id); closeErr == nil || errors.Is(closeErr, quic.ErrPathClosed) {
+			return context.Canceled
+		}
+	}
 	if errors.Is(err, context.Canceled) || (err != nil && m.paused()) {
 		return context.Canceled
 	}
@@ -274,6 +303,7 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 		m.mu.Lock()
 		m.direct = true
 		m.mu.Unlock()
+		m.applySelection(c)
 		return nil
 	}
 	if replacing {
@@ -288,7 +318,7 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 		}
 		// The candidate is still marked Backup. A preference may have
 		// changed while validating it, so re-check before retiring anything.
-		replace := want == i || !activeRoute(c, old) || failedRoute(c, old) ||
+		replace := want == i || (m.current > m.automaticCount() && m.requestedPath() <= 0) || !activeRoute(c, old) || failedRoute(c, old) ||
 			(m.policy == nil && want == 0 && r.rtt > 0 && oldRTT > m.tolerance && r.rtt < oldRTT-m.tolerance)
 		status := quic.PathStatusAvailable
 		if m.backup(i) {
@@ -315,6 +345,7 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 	m.mu.Lock()
 	m.current = i
 	m.mu.Unlock()
+	m.applySelection(c)
 	return nil
 }
 
@@ -346,7 +377,7 @@ func (m *rotation) recordProbe(i int, now time.Time, success bool) {
 	}
 	b.failures++
 	base := 3 * time.Minute
-	if i == m.preferred {
+	if i == m.preferred || i == m.requestedPath() {
 		base = preferredBackoff
 	}
 	delay := min(30*time.Minute, base<<min(b.failures-1, 7))
@@ -368,16 +399,22 @@ func (m *rotation) retryPreferred() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.retries[m.preferred].until = time.Time{}
+	if i := m.requestedPath(); i > 0 {
+		m.retries[i].until = time.Time{}
+	}
 }
 
 func (m *rotation) nextRelay(now time.Time, want int, failed, due bool) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	n := len(m.addrs) - 1
+	n := m.automaticCount()
 	if want != 0 && want != m.current && !now.Before(m.retries[want].until) {
 		return want
 	}
-	if m.current != 0 && !failed && (want != 0 || !due) {
+	// Do not keep a manual-only tunnel as the automatic spare merely
+	// because the URL-test winner is cooling down. Try another member.
+	retireManual := m.current > n && m.requestedPath() <= 0
+	if m.current != 0 && !failed && !retireManual && (want != 0 || !due) {
 		return 0
 	}
 	rescue := 0
@@ -441,18 +478,27 @@ func (m *rotation) maintain(c *quic.Conn) {
 			continue
 		default:
 		}
+		select {
+		case <-m.wake:
+			retryDirect, retryRelay = time.Time{}, time.Time{}
+			m.retryPreferred()
+		default:
+		}
 		previous := m.current
 		m.refresh(c)
 		if changed, _ := m.readPolicy(); changed {
 			retryRelay = time.Time{}
 		}
+		m.applySelection(c)
 		now := time.Now()
 		failed := m.current != 0 && failedRoute(c, m.routes[m.current])
 		urgent := m.relayFailureEdge(previous, failed)
 		// A failed handover may leave the old address active but unreachable.
 		// Revalidate on a fresh socket; never rebind the still registered path.
 		staleDirect := m.policy != nil && m.direct && m.stale[0] && failedRoute(c, m.routes[0])
-		if !urgent && (!m.direct || staleDirect) && !now.Before(retryDirect) {
+		manual := m.requestedPath()
+		firstRelay := manual > 0 && manual != m.current && !now.Before(retryRelay) && !now.Before(m.retries[manual].until)
+		if !urgent && !firstRelay && (!m.direct || staleDirect) && !now.Before(retryDirect) {
 			var err error
 			if staleDirect {
 				err = m.replaceNetworkPath(c, 0)
@@ -514,7 +560,7 @@ func (m *rotation) maintain(c *quic.Conn) {
 		case <-m.changed:
 			m.handover(c)
 		case <-m.wake:
-			retryRelay = time.Time{}
+			retryDirect, retryRelay = time.Time{}, time.Time{}
 			m.retryPreferred()
 		}
 	}
@@ -523,5 +569,12 @@ func (m *rotation) maintain(c *quic.Conn) {
 // ValidateRelays rejects invalid proxy configuration before opening a socket.
 func ValidateRelays(primary string, candidates []string) error {
 	_, err := newRotation(primary, candidates, 0, 0)
+	return err
+}
+
+// ValidateSelectionRelays accepts an extra manual-only route only for an
+// explicitly shared selector. Ordinary relay configurations retain their cap.
+func ValidateSelectionRelays(primary string, candidates []string, automatic int) error {
+	_, err := newSelectedRotation(primary, candidates, 0, 0, NewPathSelection(automatic))
 	return err
 }

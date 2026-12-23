@@ -111,6 +111,12 @@ func MPGroupPolicy(o MPQUICOption, proxies map[string]C.Proxy) (mp.GroupPolicy, 
 // NewGroupSession builds a private transport, not a selectable proxy. Use the
 // group's own name for connection chains, and derive policy from its members.
 func NewGroupSession(o MPQUICOption, proxies map[string]C.Proxy) (*mpProxy, error) {
+	return NewSharedGroupSession(o, proxies, 0)
+}
+
+// NewSharedGroupSession reserves the first automatic paths for the relay
+// group and keeps any additional tunnel strictly manual. Zero is legacy.
+func NewSharedGroupSession(o MPQUICOption, proxies map[string]C.Proxy, automatic int) (*mpProxy, error) {
 	policy, err := MPGroupPolicy(o, proxies)
 	if err != nil {
 		return nil, err
@@ -118,11 +124,19 @@ func NewGroupSession(o MPQUICOption, proxies map[string]C.Proxy) (*mpProxy, erro
 	if policy == nil || o.Name != o.FallbackGroup {
 		return nil, fmt.Errorf("mpquic: expected the owning fallback group")
 	}
-	inner, err := NewMPQUIC(o)
+	inner, err := newMPQUIC(o, automatic)
 	if err != nil {
 		return nil, err
 	}
 	p := inner.(*mpProxy)
 	p.policy = policy
 	return p, nil
+}
+
+// SelectPath updates the next dial and wakes an existing session without
+// taking the dial mutex or tearing down any application streams.
+func (p *mpProxy) SelectPath(index int) {
+	if p.selection != nil {
+		p.selection.Set(index)
+	}
 }

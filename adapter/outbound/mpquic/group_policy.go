@@ -20,7 +20,7 @@ func (m *rotation) readPolicy() (changed, dialRelayFirst bool) {
 		return false, false
 	}
 	i, prefer := m.policy()
-	if i < 1 || i >= len(m.addrs) {
+	if i < 1 || i > m.automaticCount() {
 		// No known target: retain the validated spare.
 		i, prefer = 0, false
 	}
@@ -34,14 +34,21 @@ func (m *rotation) dialOrder() []int {
 	_, relayFirst := m.readPolicy()
 	order := make([]int, 0, len(m.addrs))
 	order = append(order, 0)
-	if m.choice != 0 {
-		order = append(order, m.choice)
+	choice := m.choice
+	if i := m.requestedPath(); i >= 0 {
+		relayFirst = i > 0
+		if relayFirst {
+			choice = i
+		}
+	}
+	if choice != 0 {
+		order = append(order, choice)
 		if relayFirst {
 			order[0], order[1] = order[1], order[0]
 		}
 	}
-	for i := 1; i < len(m.addrs); i++ {
-		if i != m.choice {
+	for i := 1; i <= m.automaticCount(); i++ {
+		if i != choice {
 			order = append(order, i)
 		}
 	}
@@ -52,5 +59,5 @@ func (m *rotation) dialOrder() []int {
 // QUIC uses a backup when no healthy primary exists and switches back on
 // recovery without the rotation worker rewriting either role.
 func (m *rotation) backup(i int) bool {
-	return m.fallback && i != 0
+	return m.fallback && ((i != 0) != m.relayPrimary)
 }

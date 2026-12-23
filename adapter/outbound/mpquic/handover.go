@@ -82,43 +82,74 @@ func (r *relayConn) rebind() error {
 	return nil
 }
 
-// An in-progress challenger on the old network must not hold up recovery.
-func (m *rotation) validate(c *quic.Conn, r *route, backup bool, timeout time.Duration) error {
+// Only the rotation worker owns a probe window. A network change cancels
+// the whole window, including both candidates of a staggered handover.
+func (m *rotation) probeContext(c *quic.Conn, timeout time.Duration) (context.Context, context.CancelFunc) {
 	m.mu.Lock()
-	if m.paused() || len(m.changed) != 0 {
+	if m.paused() || len(m.changed) != 0 || (m.inProbe && len(m.wake) != 0) {
 		m.mu.Unlock()
-		return context.Canceled
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(c.Context(), timeout)
 	m.cancelProbe = cancel
 	m.mu.Unlock()
-	defer func() {
+	return ctx, func() {
 		cancel()
 		m.mu.Lock()
 		m.cancelProbe = nil
 		m.mu.Unlock()
-	}()
-	return r.join(ctx, c, backup)
+	}
 }
 
-// Called only by maintain. No stream, application socket, or TLS session
-// is recreated. Keep both old paths until their replacements validate.
-func (m *rotation) replaceNetworkPath(c *quic.Conn, i int) error {
-	old := m.routes[i]
+func (m *rotation) validate(c *quic.Conn, r *route, backup bool, timeout time.Duration) error {
+	ctx, stop := m.probeContext(c, timeout)
+	if ctx == nil {
+		return context.Canceled
+	}
+	defer stop()
+	// A cold upstream UDP proxy may still be opening when QUIC's first
+	// validation expires. Only retry the explicitly requested relay, once,
+	// on the same NAT mapping and within the original cancellation window.
+	before := r.relay.tx.Load()
+	err := r.join(ctx, c, backup)
+	if err != nil && ctx.Err() == nil && r.relay.tx.Load() != before {
+		if i := m.requestedPath(); i > 0 && m.routes[i] == r {
+			return r.join(ctx, c, backup)
+		}
+	}
+	return err
+}
+
+func (m *rotation) prepareNetworkPath(i int) (*route, error) {
 	fresh := m.parked[i]
 	if fresh == nil {
 		r, err := newRoute(m.addrs[i], m.addrs[0])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		m.parked[i], fresh = r, r
 	} else if err := fresh.relay.rebind(); err != nil {
+		return nil, err
+	}
+	return fresh, nil
+}
+
+func (m *rotation) replaceNetworkPath(c *quic.Conn, i int) error {
+	fresh, err := m.prepareNetworkPath(i)
+	if err != nil {
 		return err
 	}
 	if err := m.validate(c, fresh, true, 3*time.Second); err != nil {
 		return err
 	}
-	if len(m.changed) != 0 {
+	return m.commitNetworkPath(c, i)
+}
+
+// Only the rotation worker may publish a validated path or close its
+// predecessor. Never close a working route just because a probe timed out.
+func (m *rotation) commitNetworkPath(c *quic.Conn, i int) error {
+	old, fresh := m.routes[i], m.parked[i]
+	if m.paused() || len(m.changed) != 0 {
 		_ = c.ClosePath(fresh.id)
 		return context.Canceled
 	}
@@ -146,6 +177,54 @@ func (m *rotation) replaceNetworkPath(c *quic.Conn, i int) error {
 	return nil
 }
 
+// Let a healthy primary finish first, but don't spend its entire validation
+// timeout before testing the other route. Both use distinct parked sockets
+// and initially advertise Backup. Drain both before reusing either socket.
+func (m *rotation) replaceNetworkPair(c *quic.Conn, first, second int) {
+	ctx, stop := m.probeContext(c, 3*time.Second)
+	if ctx == nil {
+		return
+	}
+	defer stop()
+	type result struct {
+		index int
+		err   error
+	}
+	done := make(chan result, 2)
+	start := func(i int) {
+		fresh, err := m.prepareNetworkPath(i)
+		if err != nil {
+			done <- result{i, err}
+			return
+		}
+		go func() { done <- result{i, fresh.join(ctx, c, true)} }()
+	}
+	finish := func(r result) {
+		if r.err == nil {
+			// Failures leave the stale flag set for the second round.
+			_ = m.commitNetworkPath(c, r.index)
+		}
+	}
+	start(first)
+	pending := 1
+	timer := time.NewTimer(140 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		finish(r)
+		pending--
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	if ctx.Err() == nil {
+		start(second)
+		pending++
+	}
+	for ; pending > 0; pending-- {
+		finish(<-done)
+	}
+}
+
 func (m *rotation) handover(c *quic.Conn) {
 	if m.paused() {
 		return
@@ -154,27 +233,28 @@ func (m *rotation) handover(c *quic.Conn) {
 	for i, r := range m.routes {
 		m.stale[i] = r != nil
 	}
-	// Refresh direct first unless only a healthy relay was carrying the
-	// bound session. This changes probe order, never the replacement roles.
+	m.stale[0] = true // Re-probe direct even when the first dial used a relay.
+	// Prefer the healthy foreground, including an explicitly pinned relay.
 	order := []int{0}
 	if m.current != 0 {
 		order = append(order, m.current)
 		direct, relay := m.routes[0], m.routes[m.current]
-		if m.policy != nil && (!m.direct || direct == nil || failedRoute(c, direct)) &&
+		if m.policy != nil && (m.backup(0) || !m.direct || direct == nil || failedRoute(c, direct)) &&
 			relay != nil && !failedRoute(c, relay) {
 			order[0], order[1] = order[1], order[0]
 		}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
+		if m.policy != nil && len(order) == 2 && m.stale[0] && m.stale[m.current] {
+			m.replaceNetworkPair(c, order[0], order[1])
+			continue
+		}
 		for _, i := range order {
-			if c.Context().Err() != nil || len(m.changed) != 0 {
+			if c.Context().Err() != nil || len(m.changed) != 0 || m.paused() {
 				return
 			}
-			if i == 0 && !m.direct || m.stale[i] {
-				if err := m.replaceNetworkPath(c, i); err != nil && c.Context().Err() == nil && len(m.changed) == 0 {
-					// A subsequent attempt opens another port, never the old mapping.
-					m.stale[i] = true
-				}
+			if m.stale[i] {
+				_ = m.replaceNetworkPath(c, i)
 			}
 		}
 	}
