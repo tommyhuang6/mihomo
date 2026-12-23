@@ -21,13 +21,43 @@ type rotation struct {
 	tolerance, step time.Duration
 	wake            chan struct{}
 	cursor          int
-	preferredAfter  time.Time
 
 	// One worker owns the routes and updates the public snapshot. Callers
 	// never wait on network operations while inspecting/changing preference.
 	mu                 sync.RWMutex
 	direct             bool
-	current, preferred int // indexes, 0 = no current relay / automatic choice
+	current, preferred int            // indexes, 0 = no current relay / automatic choice
+	retries            [16]relayRetry // same indexes as routes; primary is never penalized
+}
+
+type relayRetry struct {
+	failures int
+	until    time.Time
+}
+
+// RelayBackoff is the address-free retry state of one candidate.
+type RelayBackoff struct {
+	Failures         int `json:"failures"`
+	RemainingSeconds int `json:"remaining_seconds"`
+}
+
+// RelayBackoffs follows RelayCandidates order and excludes the direct path.
+func RelayBackoffs(c *quic.Conn) []RelayBackoff {
+	v, ok := rotations.Load(c)
+	if !ok {
+		return nil
+	}
+	m := v.(*rotation)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	now := time.Now()
+	out := make([]RelayBackoff, len(m.addrs)-1)
+	for i := range out {
+		b := m.retries[i+1]
+		remaining := max(0, b.until.Sub(now))
+		out[i] = RelayBackoff{b.failures, int((remaining + time.Second - 1) / time.Second)}
+	}
+	return out
 }
 
 func newRotation(first string, group []string, tolerance, interval time.Duration) (*rotation, error) {
@@ -186,7 +216,14 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 		m.routes[i] = r
 	}
 	replacing := i != 0 && m.current != 0
-	if err := r.join(c, replacing); err != nil {
+	before := r.relay.tx.Load()
+	err := r.join(c, replacing)
+	// Do not blame a relay for a local path-ID shortage. A validated
+	// candidate is healthy even when it loses the latency comparison.
+	if i != 0 && (err == nil || (c.Context().Err() == nil && r.relay.tx.Load() != before)) {
+		m.recordProbe(i, time.Now(), err == nil)
+	}
+	if err != nil {
 		return err
 	}
 	m.register(c, i)
@@ -251,19 +288,70 @@ func (m *rotation) report(c *quic.Conn) {
 // before retrying it. An explicit user selection clears this hold.
 const preferredBackoff = 15 * time.Second
 
+func (m *rotation) recordProbe(i int, now time.Time, success bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b := &m.retries[i]
+	if success {
+		*b = relayRetry{}
+		return
+	}
+	b.failures++
+	base := 3 * time.Minute
+	if i == m.preferred {
+		base = preferredBackoff
+	}
+	delay := min(30*time.Minute, base<<min(b.failures-1, 7))
+	if len(m.addrs) == 2 {
+		delay = 3 * time.Second // no other relay to try
+	}
+	b.until = now.Add(delay)
+}
+
+func (m *rotation) holdPreferred(i int, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if until := now.Add(preferredBackoff); m.retries[i].until.Before(until) && len(m.addrs) > 2 {
+		m.retries[i].until = until
+	}
+}
+
+func (m *rotation) retryPreferred() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.retries[m.preferred].until = time.Time{}
+}
+
 func (m *rotation) nextRelay(now time.Time, want int, failed, due bool) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	n := len(m.addrs) - 1
-	noAlternative := n == 1 || (n == 2 && m.current != 0 && failed)
-	if want != 0 && want != m.current && (noAlternative || !now.Before(m.preferredAfter)) {
+	if want != 0 && want != m.current && !now.Before(m.retries[want].until) {
 		return want
 	}
 	if m.current != 0 && !failed && (want != 0 || !due) {
 		return 0
 	}
+	rescue := 0
 	for range n {
 		m.cursor = 1 + m.cursor%n
-		if m.cursor != m.current && m.cursor != want {
+		if m.cursor == m.current {
+			continue
+		}
+		if !now.Before(m.retries[m.cursor].until) {
 			return m.cursor
+		}
+		if rescue == 0 {
+			rescue = m.cursor
+		}
+	}
+	// If all alternatives are cooling down, bound the wait for just one
+	// candidate. A complete pass leaves cursor unchanged, so repeated ticks
+	// shorten the same deadline, never postpone it or retry in a tight loop.
+	if rescue != 0 && (failed || m.current == 0) {
+		b := &m.retries[rescue]
+		if until := now.Add(preferredBackoff); b.until.After(until) {
+			b.until = until
 		}
 	}
 	return 0
@@ -298,7 +386,7 @@ func (m *rotation) maintain(c *quic.Conn) {
 		want := m.preference()
 		failed := m.current != 0 && failedRoute(c, m.routes[m.current])
 		if want != 0 && want == previous && (failed || m.current != previous) {
-			m.preferredAfter = now.Add(preferredBackoff)
+			m.holdPreferred(want, now)
 		}
 		var i int
 		if !now.Before(retryRelay) {
@@ -309,7 +397,7 @@ func (m *rotation) maintain(c *quic.Conn) {
 				log.Printf("mpquic: relay %d probe: %v", i, err)
 			}
 			if i == want && m.current != i {
-				m.preferredAfter = time.Now().Add(preferredBackoff)
+				m.holdPreferred(i, time.Now())
 			}
 			next = now.Add(m.step)
 			retryRelay = time.Now().Add(3 * time.Second)
@@ -324,7 +412,7 @@ func (m *rotation) maintain(c *quic.Conn) {
 		case <-tick.C:
 		case <-m.wake:
 			retryRelay = time.Time{}
-			m.preferredAfter = time.Time{}
+			m.retryPreferred()
 		}
 	}
 }

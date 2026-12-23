@@ -40,6 +40,11 @@ h2,#selection{overflow-wrap:anywhere;min-width:0}
 .share,#time{flex:none}
 #selection{text-align:right}
 #probe,#probeUp{flex:1}
+#speed{white-space:pre-line;font-variant-numeric:tabular-nums}
+#relays summary{cursor:pointer;padding:5px 0}
+#relays .row{padding:6px 0;border-top:1px solid var(--line)}
+#relays span:first-child{overflow-wrap:anywhere}
+#relays span:last-child{white-space:nowrap}
 
 .pair b{display:block;margin:2px 0;font-size:17px;font-weight:600}
 svg{width:100%;height:33px;display:block;border-bottom:1px solid var(--line);margin-bottom:10px}
@@ -82,6 +87,11 @@ footer{line-height:1.7}
 <div class="row"><h2>本次会话的中继偏好</h2><small id="selection"></small></div>
 <div class="row tools"><select id="choice" aria-label="中继偏好"></select><button id="apply">应用</button></div>
 <p class="note" id="result" role="status"></p>
+<details id="relays" class="note" hidden>
+<summary id="relayTitle">候选中继诊断</summary>
+<p>连续失败后暂缓自动探测，仍可手动选择。探测成功后清零；未退避不代表线路已可用。</p>
+<div id="relayRows"></div>
+</details>
 </section>
 <section>
 <div class="row"><h2>主动探测</h2><small>间隔 30 秒 · 限时 20 秒</small></div>
@@ -92,7 +102,7 @@ footer{line-height:1.7}
 <p class="note" id="cooldown"></p>
 <p class="note" id="speed" role="status"></p>
 </section>
-<footer>前台每 2 秒更新。中继编号为本地候选列表的顺序，不代表订阅原编号；会话结束恢复自动。路径占比按当前各路径累计收发字节计算，包含协议开销和重传。趋势显示最近采样的往返延迟与本端发送丢包率，分别缩放。带宽估计仅代表上行，不等于下载速度。</footer>
+<footer>前台每 2 秒更新。中继编号为本地候选列表的顺序，不代表订阅原编号；会话结束恢复自动。路径占比按当前各路径累计收发字节计算，包含协议开销和重传。本端判丢是本机 QUIC 对发送包的判断，可能受回执延迟或乱序影响，不等于实际物理丢包率。趋势图分别缩放。上行估计带宽不代表下载速度。</footer>
 </div>
 </main>
 <template id="card">
@@ -101,7 +111,7 @@ footer{line-height:1.7}
 <div class="bar"><i></i></div>
 <div class="pair">
 <div><small>往返延迟</small><b class="rtt"></b><svg viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true"><polyline/></svg></div>
-<div><small>区间丢包</small><b class="percent"></b><svg viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true"><polyline class="loss"/></svg></div>
+<div><small>本端判丢</small><b class="percent"></b><svg viewBox="0 0 120 34" preserveAspectRatio="none" aria-hidden="true"><polyline class="loss"/></svg></div>
 </div>
 <small class="detail wire"></small><small class="detail link"></small><small class="detail estimate"></small>
 </article>
@@ -126,7 +136,7 @@ function state(text,kind=''){
   $('state').className=kind
 }
 function login(msg=''){
-  token='';current=null;historyByPath.clear();
+  token='';current=null;historyByPath.clear();$('speed').textContent='';
   $('warning').textContent=msg;
   $('login').hidden=false;$('panel').hidden=true;
   state('待授权')
@@ -160,7 +170,7 @@ function draw(d){
   const relay=i=>i?(d.names?.[i-1]||'候选 '+String(i).padStart(2,'0')):'直连';
   const now=performance.now(),same=current&&current.session===d.session,dt=(now-lastAt)/1000;
   if(!same){
-    historyByPath.clear();$('result').textContent='';$('speed').textContent=''
+    historyByPath.clear();$('result').textContent=''
   }
   const paths=d.paths||[],active=paths.filter(p=>p.active);
   state(!d.session?'空闲':active.length+' 路活跃',d.session?'ok':'');
@@ -184,15 +194,15 @@ function draw(d){
     el.querySelector('i').style.width=share+'%';
     const h=historyByPath.get(p.id)||{rtt:[],loss:[]};
     const sent=p.sent-h.sent;
-    const loss=sent>0&&p.lost-h.lost<=sent?Math.max(0,p.lost-h.lost)*100/sent:null;
+    const lost=p.lost-h.lost,loss=sent>0&&lost>=0&&lost<=sent?lost*100/sent:null;
     set('.rtt',latency(p.rtt));set('.percent',loss===null?'—':loss.toFixed(1)+'%');
-    h.rtt.push(p.rtt);h.loss.push(loss??0);
+    h.rtt.push(p.rtt);if(loss!==null)h.loss.push(loss);
     h.rtt=h.rtt.slice(-30);h.loss=h.loss.slice(-30);
     spark(el.querySelector('polyline'),h.rtt);spark(el.querySelector('.loss'),h.loss);
     h.sent=p.sent;h.lost=p.lost;historyByPath.set(p.id,h);
     set('.wire','↓ '+bytes(p.rx)+'　↑ '+bytes(p.tx)+'　抖动 '+latency(p.jitter));
     set('.link','上行交付 '+rate(p.delivery)+(p.limited?' · 发送需求不足':''));
-    set('.estimate',p.estimate>0?'估计带宽 '+rate(p.estimate)+' · 置信度 '+Math.round(p.confidence*100)+'%':'带宽样本不足');
+    set('.estimate',p.estimate>0?'上行估计带宽 '+rate(p.estimate)+' · 置信度 '+Math.round(p.confidence*100)+'%':'上行带宽样本不足');
     $('paths').append(el)
   }
   $('selection').textContent=d.selected?'当前 '+relay(d.selected):'暂无中继';
@@ -205,6 +215,18 @@ function draw(d){
     }
     choice.value=String(d.preferred||0)
   }
+  const backoffs=d.backoffs||[];
+  $('relays').hidden=!backoffs.length;
+  $('relayRows').replaceChildren();
+  const cooling=backoffs.filter(row=>row.remaining_seconds>0).length;
+  $('relayTitle').textContent='候选中继诊断 · '+cooling+' / '+backoffs.length+' 正在退避';
+  backoffs.forEach(({failures,remaining_seconds:seconds},i)=>{
+    const line=document.createElement('div'),name=document.createElement('span'),info=document.createElement('span');
+    line.className='row';name.textContent=relay(i+1);
+    info.textContent='失败 '+failures+' 次 · '+(seconds>0?'退避 '+seconds+' 秒':'未退避');
+    if(seconds>0)info.className='error';
+    line.append(name,info);$('relayRows').append(line)
+  });
   if(d.probeWait>0&&!probing)nextProbe=Date.now()+d.probeWait*1000;
   current=d;lastAt=now;controls()
 }
@@ -241,12 +263,25 @@ async function probe(upload){
   const sizeMiB=Number($('sizeMiB').value);
   if(!current?.session||!current.canProbe||probing||Date.now()<nextProbe||![1,4,8].includes(sizeMiB))return;
   const session=current.session;
-  probing=true;controls();$('speed').textContent=(upload?'上传':'下载')+'目标：'+sizeMiB+' MiB';
+  const direction=upload?'上传':'下载';
+  probing=true;controls();$('speed').className='note';$('speed').textContent=direction+'目标：'+sizeMiB+' MiB';
   try{
     const res=await api('benchmark',{session,upload,sizeMiB});
-    if(res.bytes!==sizeMiB*1048576||!Number.isFinite(res.seconds)||res.seconds<=0)throw Error('探测结果不完整');
-    if(current?.session===session)$('speed').textContent=(upload?'上传':'下载')+' '+sizeMiB+' MiB · 平均速率 '+rate(res.bytes/res.seconds)+' · '+Number(res.seconds).toFixed(2)+' 秒'
-  }catch(e){if(current?.session===session)$('speed').textContent=e.message}finally{probing=false;controls()}
+    if(res.session!==session||res.upload!==upload||res.bytes!==sizeMiB*1048576||
+       !Number.isFinite(res.seconds)||res.seconds<=0||res.seconds>20||
+       !Number.isFinite(res.bytesPerSecond)||res.bytesPerSecond<=0)throw Error('探测结果不完整');
+    if(token){
+      $('speed').className='note mint';
+      $('speed').textContent=new Date().toLocaleTimeString('zh-CN',{hour12:false})+' · 会话 '+session+' · '+direction+'完成 '+sizeMiB+' MiB'+
+        '\n耗时 '+res.seconds.toFixed(3)+' 秒（含请求往返）'+
+        '\n平均 '+rate(res.bytesPerSecond)+' · '+(res.bytesPerSecond*8/1e6).toFixed(2)+' Mbps'
+    }
+  }catch(e){
+    if(token){
+      $('speed').className='note error';
+      $('speed').textContent=direction+'未完成 · 不计入测速。'+(e.name==='AbortError'?'请求超时':e.message)
+    }
+  }finally{probing=false;controls()}
 }
 $('probe').onclick=()=>probe(false);
 $('probeUp').onclick=()=>probe(true);

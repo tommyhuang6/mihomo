@@ -110,6 +110,7 @@ type statusSnapshot struct {
 	Down       uint64         `json:"down"`
 	Candidates int            `json:"candidates"`
 	Names      []string       `json:"names,omitempty"`
+	Backoffs   []RelayBackoff `json:"backoffs,omitempty"`
 	CanProbe   bool           `json:"canProbe"`
 	ProbeWait  int            `json:"probeWait,omitempty"`
 	Preferred  int            `json:"preferred"`
@@ -143,6 +144,11 @@ func (s *statusConn) snapshot() statusSnapshot {
 	_, secondary, preferred := RelayStatus(s.conn)
 	candidates := RelayCandidates(s.conn)
 	out.Candidates = len(candidates)
+	// Like Names, these are indexed by candidate number minus one. Do not
+	// expose relay addresses or attach stale metrics after session teardown.
+	if items := RelayBackoffs(s.conn); len(items) == out.Candidates {
+		out.Backoffs = items
+	}
 	out.CanProbe = hasProbeProtocol(s.conn)
 	for i, a := range candidates {
 		if a == secondary {
@@ -321,12 +327,25 @@ func (b *statusBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	size := req.SizeMiB << 20
 	elapsed, err := Benchmark(ctx, s.conn, size, req.Upload)
 	h.Set("X-Probe-Wait", strconv.Itoa(b.probeWait(time.Now())))
-	if err != nil || elapsed <= 0 {
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	writeProbeResult(w, req, elapsed, err)
+}
+
+// Only complete probes have a speed. The requested payload size is not
+// evidence of delivery on a failed or cancelled stream.
+func writeProbeResult(w http.ResponseWriter, req statusCommand, elapsed time.Duration, err error) {
+	if err != nil || elapsed <= 0 || elapsed > benchTimeout {
 		http.Error(w, "probe failed", http.StatusBadGateway)
 		return
 	}
-	h.Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"bytes": size, "seconds": elapsed.Seconds()})
+	size := req.SizeMiB << 20
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"session": req.Session, "upload": req.Upload, "bytes": size,
+		"seconds": elapsed.Seconds(), "bytesPerSecond": float64(size) / elapsed.Seconds(),
+	})
 }
 
 const probeInterval = 30 * time.Second

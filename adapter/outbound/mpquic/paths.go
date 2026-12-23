@@ -16,13 +16,18 @@ import (
 // Config is shared by the opt-in client and server only.
 func Config() *quic.Config {
 	cfg := &quic.Config{
-		EnableDatagrams:            true,
-		DisablePathMTUDiscovery:    true,
-		InitialPacketSize:          1200,
-		KeepAlivePeriod:            10 * time.Second,
-		MaxIdleTimeout:             60 * time.Second,
-		MaxPaths:                   3,
-		MultipathControllerFactory: NewScheduler,
+		// Allow useful progress while a gap on the slower path is repaired.
+		// This is receive credit, not the congestion window. Keep the normal
+		// 1.5x connection/stream ratio and both existing maximum windows.
+		InitialStreamReceiveWindow:     1536 << 10,
+		InitialConnectionReceiveWindow: 2304 << 10,
+		EnableDatagrams:                true,
+		DisablePathMTUDiscovery:        true,
+		InitialPacketSize:              1200,
+		KeepAlivePeriod:                10 * time.Second,
+		MaxIdleTimeout:                 60 * time.Second,
+		MaxPaths:                       3,
+		MultipathControllerFactory:     NewScheduler,
 	}
 	ConfigureCC(cfg)
 	return cfg

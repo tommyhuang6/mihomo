@@ -65,6 +65,10 @@ func NewHY2DatagramMux(c *quic.Conn) *DatagramMux {
 }
 
 func ServeHY2(ctx context.Context, addr string, config *tls.Config, password string) error {
+	return (ServerOptions{}).ServeHY2(ctx, addr, config, password)
+}
+
+func (o ServerOptions) ServeHY2(ctx context.Context, addr string, config *tls.Config, password string) error {
 	if !validHY2Secret(password) || config == nil || config.ClientCAs == nil || config.GetConfigForClient != nil {
 		return errHY2Auth
 	}
@@ -72,7 +76,7 @@ func ServeHY2(ctx context.Context, addr string, config *tls.Config, password str
 	tc.NextProtos = []string{HY2ALPN}
 	tc.ClientAuth = tls.RequireAndVerifyClientCert
 	tc.MinVersion = tls.VersionTLS13
-	cfg := Config()
+	cfg := o.config()
 	cfg.MaxIncomingStreams = 128
 	cfg.MaxIncomingUniStreams = 8 // control and QPACK streams must be allowed
 	ln, err := quic.ListenAddr(addr, tc, cfg)

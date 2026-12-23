@@ -120,16 +120,20 @@ func bothActive(c *quic.Conn) bool {
 }
 
 func TestMultipathStreamFailover(t *testing.T) {
-	for cut, name := range []string{"primary", "secondary"} {
+	for cut, name := range []string{"primary", "secondary", "primary_with_access_hint"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			sid, sp := localIdentity(t, x509.ExtKeyUsageServerAuth)
 			cid, cp := localIdentity(t, x509.ExtKeyUsageClientAuth)
+			var options ServerOptions
+			if cut == 2 {
+				options.AccessMbps = 15
+			}
 			ln, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
 				Certificates: []tls.Certificate{sid}, NextProtos: []string{ALPN},
 				ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: cp,
-			}, Config())
+			}, options.config())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -191,9 +195,10 @@ func TestMultipathStreamFailover(t *testing.T) {
 				t.Fatal(err)
 			}
 			beforeA, beforeB = a.down.Load()-beforeA, b.down.Load()-beforeB
-			t.Logf("both paths carried downlink before cut: %d and %d bytes", beforeA, beforeB)
-			if beforeA < 1200 || beforeB < 1200 {
-				t.Fatal("both paths must carry the same stream before the cut")
+			t.Logf("downlink on each path before cut: %d and %d bytes", beforeA, beforeB)
+			// With the access hint the other path may be entirely on standby.
+			if beforeA < 1200 || (cut != 2 && beforeB < 1200) {
+				t.Fatal("expected pre-cut stream traffic missing")
 			}
 			doomed.blocked.Store(true)
 			saved := survivor.down.Load()

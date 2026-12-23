@@ -80,6 +80,10 @@ func dial(ctx context.Context, network, target string) (net.Conn, error) {
 }
 
 func Serve(ctx context.Context, addr string, tlsConfig *tls.Config) error {
+	return (ServerOptions{}).Serve(ctx, addr, tlsConfig)
+}
+
+func (o ServerOptions) Serve(ctx context.Context, addr string, tlsConfig *tls.Config) error {
 	if tlsConfig == nil || tlsConfig.ClientCAs == nil || tlsConfig.GetConfigForClient != nil {
 		return errors.New("mpquic: static client trust pool required")
 	}
@@ -87,7 +91,7 @@ func Serve(ctx context.Context, addr string, tlsConfig *tls.Config) error {
 	tc.ClientAuth = tls.RequireAndVerifyClientCert
 	tc.MinVersion = tls.VersionTLS13
 	tc.NextProtos = []string{ALPN}
-	cfg := Config()
+	cfg := o.config()
 	cfg.MaxIncomingStreams = 128
 	cfg.MaxIncomingUniStreams = -1
 	ln, err := quic.ListenAddr(addr, tc, cfg)
@@ -326,7 +330,7 @@ func auditPaths(c *quic.Conn) {
 			}
 			if m, ok := c.MultipathController().(*scheduler); ok {
 				for id, stat := range m.GetStatistics() {
-					log.Printf("active=%d distinct_ips=%d path=%d sent=%d lost=%d rtt=%v", active, len(ips), id, stat.BytesSent, stat.PacketsLost, stat.SmoothedRTT)
+					log.Printf("active=%d distinct_ips=%d path=%d sent=%d packets=%d lost=%d rtt=%v stream_holds=%d", active, len(ips), id, stat.BytesSent, stat.PacketsSent, stat.PacketsLost, stat.SmoothedRTT, m.streamHolds(id))
 				}
 			}
 		}

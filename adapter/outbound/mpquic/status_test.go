@@ -233,3 +233,55 @@ func TestStatusConcurrentProbes(t *testing.T) {
 		t.Fatal("invalid countdown")
 	}
 }
+
+func TestStatusBackoffOrder(t *testing.T) {
+	snap := statusSnapshot{
+		Candidates: 2,
+		Backoffs: []RelayBackoff{
+			{Failures: 2, RemainingSeconds: 59},
+			{},
+		},
+	}
+	b, err := json.Marshal(snap)
+	var out struct {
+		Backoffs []struct {
+			Failures int `json:"failures"`
+			Seconds  int `json:"remaining_seconds"`
+		} `json:"backoffs"`
+	}
+	if err != nil || json.Unmarshal(b, &out) != nil || len(out.Backoffs) != 2 ||
+		out.Backoffs[0].Failures != 2 || out.Backoffs[0].Seconds != 59 ||
+		out.Backoffs[1].Failures != 0 || out.Backoffs[1].Seconds != 0 {
+		t.Fatalf("candidate order or backoff fields lost: %s, %v", b, err)
+	}
+}
+
+func TestStatusProbeResult(t *testing.T) {
+	req := statusCommand{Session: 6, Upload: true, SizeMiB: 4}
+	rec := httptest.NewRecorder()
+	writeProbeResult(rec, req, 2*time.Second, nil)
+	var result struct {
+		Session        uint64
+		Upload         bool
+		Bytes          int
+		Seconds        float64
+		BytesPerSecond float64
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 200 ||
+		result.Session != req.Session || !result.Upload || result.Bytes != 4<<20 ||
+		result.Seconds != 2 || result.BytesPerSecond != 2<<20 {
+		t.Fatalf("invalid complete result: %s", rec.Body.String())
+	}
+	for _, tc := range []struct {
+		elapsed time.Duration
+		err     error
+	}{
+		{0, nil}, {benchTimeout + 1, nil}, {time.Second, errFrame},
+	} {
+		rec = httptest.NewRecorder()
+		writeProbeResult(rec, req, tc.elapsed, tc.err)
+		if rec.Code != 502 || strings.Contains(rec.Body.String(), "bytes") || strings.Contains(rec.Body.String(), "seconds") {
+			t.Fatal("failed probe reported transfer statistics")
+		}
+	}
+}

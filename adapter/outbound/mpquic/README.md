@@ -31,7 +31,7 @@ normal Mihomo proxy.
 
 ```sh
 git clone https://github.com/tommyhuang6/mp-quic-go ../mp-quic-go
-git -C ../mp-quic-go checkout --detach a4dab7b7953bb247e6490c9ea0f942df3e4ceda3
+git -C ../mp-quic-go checkout --detach a0d5a71cc8c2df8ffdda541f7fd54086a1982bad
 go work use ../mp-quic-go
 tags=with_mpquic,with_mpbbr
 go test -tags "$tags" ./adapter/outbound/mpccbridge
@@ -56,6 +56,19 @@ expiry. On the server, as an unprivileged user:
 ```sh
 ./mp-server -listen 0.0.0.0:8443 -cert server.crt -key server.key -ca trusted-client.crt
 ```
+
+On a **dedicated**, opt-in endpoint with the fork above, the optional
+`-access-mbps` flag hints at the shared last-mile download capacity, in
+decimal Mbps. The default is 0 (off). This is neither a speed limit nor a
+per-network detector. For example, for a device with 15–20 Mbps total
+access, test `-access-mbps 15` against the same binary without the flag.
+It applies to the whole listener; do not assume that value applies on
+cellular or a different Wi-Fi network. The sender gives the handshake path
+a short head start and checks its measured ACK delivery against the hint.
+If it already supplies at least 85% of the hint, prefer it for fresh STREAM
+data while progress continues. A silent or failing path cannot retain this
+preference. The other path stays eligible for recovery. This can trade some
+startup throughput on independent links for less reordering on shared ones.
 
 Allow UDP only as necessary. Only public destination addresses are accepted;
 this is not a substitute for host/network egress policies. Configure both IPv4
@@ -134,7 +147,11 @@ working relay for an unreachable candidate. Changes last for this session.
 The new relay is probed as a backup before retiring the old one. Relay
 comparison starts at the first outgoing datagram, not while waiting for a
 free path ID. A failed preference is retried with backoff when alternatives
-are available. An explicit reselection clears the backoff. Initial
+are available. Automatic candidates also back off after actual failed
+probes, up to 30 minutes, with a shorter retry when no viable relay
+remains. Waiting for an available path ID is not counted as relay failure.
+The page reports pending retry times. An explicit reselection clears the
+wait. Initial
 handshakes are sequential under a bounded dial deadline; a full sweep is
 not guaranteed during a cold-start outage.
 
@@ -165,6 +182,15 @@ not guaranteed during a cold-start outage.
   and backs off when delay does not respond. Duplicate opening frames do not
   train the acknowledged delivery estimator. ACK-only packets do not consume
   the BBR data pacing budget.
+* The opt-in transport starts with 1.5 MiB of stream receive credit and
+  2.25 MiB for the connection. Neither maximum window changes. With the
+  fork above, repeated loss declarations across several ACK batches plus
+  poor delivery relative to a healthy peer can temporarily steer **new**
+  STREAM data away from one path. This isn't an estimate of physical
+  packet loss. Repeated poor loaded trials can extend a subsequent hold
+  up to 5 seconds. Each wait for the preferred sender is bounded to 25 ms
+  without STREAM progress. Repairs, PTO, ACKs, and DATAGRAMs bypass this
+  wait. Route changes discard path-pair evidence.
 * TestRelayRotationStress exercises a single stream and TCP socket through
   30 local relay changes. TestMultipathUDPFailover verifies recovery of the
   existing flow after a blackhole, not lossless delivery.
@@ -184,7 +210,8 @@ not guaranteed during a cold-start outage.
 The shaped benchmarks run entirely over loopback using a temporary mutual-TLS
 identity, one QUIC stream per transfer and a byte-for-byte content check.
 They cover separate and shared FIFO serializers, asymmetric paths, and
-single-path controls. `goodput-Mbps` uses verified application payload bytes;
+single-path controls. Additional benchmarks isolate secondary loss,
+blackouts and bounded shared queues. `goodput-Mbps` uses verified application payload bytes;
 the per-path wire counters include overhead. The handshake is not timed.
 
 To test the tagged BBR bridge without adding an import of the root repository
@@ -199,7 +226,7 @@ with the BBR workspace above:
   trap 'rm zz_bridge_test.go' EXIT
   printf '%s\n' 'package mpquic_test' 'import _ "github.com/metacubex/mihomo/adapter/outbound/mpccbridge"' > zz_bridge_test.go
   go test -tags with_mpquic,with_mpbbr -timeout 3m -count=1 .
-  go test -tags with_mpquic,with_mpbbr -run '^$' -bench '^BenchmarkShaped(Large)?Download$' -benchtime=1x -count=1 -timeout 5m .
+  go test -tags with_mpquic,with_mpbbr -run '^$' -bench '^Benchmark(Shaped(Large)?Download|ImpairedDownload|SlowLoss|SharedQueue)$' -benchtime=1x -count=1 -timeout 5m .
 )
 ```
 

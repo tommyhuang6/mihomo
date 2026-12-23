@@ -14,6 +14,7 @@ func NewScheduler() quic.MultipathController {
 }
 
 type scheduler struct {
+	access   accessGate
 	policy   loadPolicy
 	mu       sync.Mutex
 	paths    map[quic.PathID]*pathMetrics
@@ -24,6 +25,7 @@ type scheduler struct {
 }
 
 type pathMetrics struct {
+	health  streamHealth
 	history loadHistory
 	quic.PathStatistics
 	loss   float64 // recent loss fraction, not a lifetime average
@@ -37,6 +39,9 @@ var _ quic.MultipathObserver = (*scheduler)(nil)
 func (s *scheduler) RegisterPath(info quic.PathInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, p := range s.paths {
+		p.health.reset()
+	}
 	s.paths[info.ID] = &pathMetrics{PathStatistics: quic.PathStatistics{PathID: info.ID}}
 }
 
@@ -49,6 +54,11 @@ func (s *scheduler) UpdatePathState(id quic.PathID, u quic.PathStateUpdate) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p := s.paths[id]; p != nil {
+		if p.failed != *u.PotentiallyFailed {
+			for _, path := range s.paths {
+				path.health.reset()
+			}
+		}
 		p.failed = *u.PotentiallyFailed
 	}
 }
@@ -74,6 +84,7 @@ func (s *scheduler) RemovePath(id quic.PathID) {
 	delete(s.paths, id)
 	s.policy.coMovement = 0
 	for _, p := range s.paths {
+		p.health.reset()
 		p.history.penalty = 0
 		p.history.previousRTT = 0
 	}
@@ -126,6 +137,10 @@ func (s *scheduler) OnPacketAcked(e quic.PathEvent) {
 		if e.AckEliciting && !e.IsPathProbe && !e.IsPathMTUProbe {
 			s.observe(p, e)
 			p.bw.acked(e)
+			if s.access.rate > 0 && p.PathID == 0 {
+				s.access.observe(e, p)
+			}
+			p.health.sample(e, false)
 			p.loss *= 31.0 / 32
 		}
 	}
@@ -139,6 +154,7 @@ func (s *scheduler) OnPacketLost(e quic.PathEvent) {
 	defer s.mu.Unlock()
 	if p := s.paths[e.PathID]; p != nil {
 		p.PacketsLost++
+		p.health.sample(e, true)
 		p.loss += (1 - p.loss) / 32
 	}
 }

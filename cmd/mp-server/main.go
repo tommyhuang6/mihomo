@@ -22,6 +22,8 @@ func main() {
 	cert := flag.String("cert", "server.crt", "server certificate chain")
 	key := flag.String("key", "server.key", "server private key")
 	hy2 := flag.String("hy2-password-file", "", "use HY2 framing plus mandatory multipath and mutual TLS on a dedicated port")
+	var opts mp.ServerOptions
+	flag.UintVar(&opts.AccessMbps, "access-mbps", 0, "optional shared download capacity hint in Mbps, not a cap (dedicated client only)")
 	flag.Parse()
 	t, err := mp.Credentials(*ca, *cert, *key, "")
 	if err != nil {
@@ -38,9 +40,9 @@ func main() {
 		if len(password) < 16 {
 			log.Fatal("hy2-mp: expected a strong, independent password")
 		}
-		err = mp.ServeHY2(ctx, *addr, t, password)
+		err = opts.ServeHY2(ctx, *addr, t, password)
 	} else {
-		err = mp.Serve(ctx, *addr, t)
+		err = opts.Serve(ctx, *addr, t)
 	}
 	if err != nil && ctx.Err() == nil {
 		log.Fatal(err)
