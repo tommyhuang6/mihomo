@@ -21,26 +21,42 @@ const handoverPathIDs = 8
 func NotifyNetworkChange() { NotifyUnderlay(true) }
 
 var offline atomic.Bool
+var underlayGeneration atomic.Uint64
 
 func (m *rotation) paused() bool { return m.policy != nil && offline.Load() }
+
+// Publish before checking the generation. A change during the initial
+// handshake must be seen either here or by NotifyUnderlay's scan. The
+// worker hasn't started yet, so concurrent hints share its one-slot queue.
+func (m *rotation) publish(c *quic.Conn, generation uint64) {
+	rotations.Store(c, m)
+	if generation != underlayGeneration.Load() {
+		m.networkHint(!offline.Load())
+	}
+}
+
+func (m *rotation) networkHint(online bool) {
+	if !m.fallback || (!online && m.policy == nil) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	select {
+	case m.changed <- struct{}{}:
+	default:
+	}
+	if m.cancelProbe != nil {
+		m.cancelProbe()
+	}
+}
 
 // NotifyUnderlay cancels local probes on loss. A real handover starts only
 // after the host reports an available network, even if it has the same ID.
 func NotifyUnderlay(online bool) {
 	offline.Store(!online)
+	underlayGeneration.Add(1)
 	rotations.Range(func(_, value any) bool {
-		m := value.(*rotation)
-		if m.fallback && (online || m.policy != nil) {
-			m.mu.Lock()
-			select {
-			case m.changed <- struct{}{}:
-			default:
-			}
-			if m.cancelProbe != nil {
-				m.cancelProbe()
-			}
-			m.mu.Unlock()
-		}
+		value.(*rotation).networkHint(online)
 		return true
 	})
 }
@@ -174,6 +190,10 @@ func (m *rotation) commitNetworkPath(c *quic.Conn, i int) error {
 		m.direct = true
 		m.mu.Unlock()
 	}
+	// A fresh path can serve immediately while its partner is still probing.
+	if m.policy != nil {
+		m.applySelection(c)
+	}
 	return nil
 }
 
@@ -229,6 +249,7 @@ func (m *rotation) handover(c *quic.Conn) {
 	if m.paused() {
 		return
 	}
+	m.quotaRetry = time.Time{}
 	m.refresh(c)
 	for i, r := range m.routes {
 		m.stale[i] = r != nil
@@ -253,7 +274,7 @@ func (m *rotation) handover(c *quic.Conn) {
 			if c.Context().Err() != nil || len(m.changed) != 0 || m.paused() {
 				return
 			}
-			if m.stale[i] {
+			if m.stale[i] && (attempt == 0 || !m.reserveForHandover(c, i)) {
 				_ = m.replaceNetworkPath(c, i)
 			}
 		}

@@ -87,7 +87,7 @@ func (m *rotation) slowDirect() bool {
 // validated. Promote before demoting; signal both ends over the same QUIC
 // connection. A failed promotion leaves the current role intact.
 func (m *rotation) applySelection(c *quic.Conn) {
-	if m.selection == nil {
+	if (m.selection == nil && m.policy == nil) || m.paused() || len(m.changed) != 0 {
 		return
 	}
 	want := m.requestedPath()
@@ -95,6 +95,19 @@ func (m *rotation) applySelection(c *quic.Conn) {
 	// merely nominated candidate. Rotation still follows the URL-test winner.
 	if want == -1 && m.slowDirect() && m.current <= m.automaticCount() {
 		want = m.current
+	}
+	// Active describes QUIC validation, not the current network. Prefer the
+	// one fresh mapping until both are revalidated, without changing the
+	// user's request. If neither is fresh leave native failover in control.
+	if m.policy != nil && m.direct && m.current != 0 {
+		switch {
+		case m.stale[0] && m.stale[m.current]:
+			return
+		case m.stale[m.current]:
+			want = 0
+		case m.stale[0] && (m.current <= m.automaticCount() || want == m.current):
+			want = m.current
+		}
 	}
 	relay := want > 0 && m.current != 0
 	if relay == m.relayPrimary || (relay && want != m.current) {
@@ -105,6 +118,9 @@ func (m *rotation) applySelection(c *quic.Conn) {
 	if relay {
 		main, spare = m.current, 0
 	} else if !m.direct {
+		return
+	}
+	if m.policy != nil && m.stale[main] {
 		return
 	}
 	r := m.routes[main]

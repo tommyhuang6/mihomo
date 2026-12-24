@@ -23,6 +23,8 @@ type rotation struct {
 	inProbe         bool               // guarded by mu; not a network handover
 	parked          [17]*route
 	stale           [17]bool
+	retryMapping    [17]time.Time // worker only; failed NAT renewal isn't a bad relay
+	quotaRetry      time.Time     // worker only: bound the wait to restore a missing standby
 	addrs           []*net.UDPAddr
 	routes          []*route
 	tolerance, step time.Duration
@@ -399,9 +401,63 @@ func (m *rotation) retryPreferred() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.retries[m.preferred].until = time.Time{}
-	if i := m.requestedPath(); i > 0 {
-		m.retries[i].until = time.Time{}
+	if i := m.requestedPath(); i >= 0 {
+		m.retryMapping[i] = time.Time{}
+		if i != 0 {
+			m.retries[i].until = time.Time{}
+		}
 	}
+}
+
+// A standby can remain Active indefinitely after its old network disappears:
+// no data is sent on it to trip the failure detector. Repair at most one
+// mapping per pass, on a parked socket, after foreground work.
+func (m *rotation) repairStale(c *quic.Conn, now time.Time) bool {
+	if m.policy == nil || m.paused() {
+		return false
+	}
+	order := [2]int{0, m.current}
+	if m.current != 0 && (m.requestedPath() == m.current || m.slowDirect()) {
+		order[0], order[1] = order[1], order[0]
+	}
+	for _, i := range order {
+		if !m.stale[i] || (i == 0 && !m.direct) || now.Before(m.retryMapping[i]) || m.reserveForHandover(c, i) {
+			continue
+		}
+		m.retryMapping[i] = now.Add(3 * time.Second)
+		fresh, err := m.prepareNetworkPath(i)
+		if err != nil {
+			return true
+		}
+		m.mu.Lock()
+		m.inProbe = true
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			m.inProbe = false
+			m.mu.Unlock()
+		}()
+		ctx, stop := m.probeContext(c, 1500*time.Millisecond)
+		if ctx == nil {
+			return true
+		}
+		// Handovers and manual requests cancel via probeContext. A failure
+		// edge must also preempt this background check. Drain before reuse.
+		done := make(chan error, 1)
+		go func() { done <- fresh.join(ctx, c, true) }()
+		select {
+		case err = <-done:
+			stop()
+		case <-m.failureWake:
+			stop()
+			err = <-done
+		}
+		if err == nil {
+			_ = m.commitNetworkPath(c, i)
+		}
+		return true
+	}
+	return false
 }
 
 func (m *rotation) nextRelay(now time.Time, want int, failed, due bool) int {
@@ -493,18 +549,10 @@ func (m *rotation) maintain(c *quic.Conn) {
 		now := time.Now()
 		failed := m.current != 0 && failedRoute(c, m.routes[m.current])
 		urgent := m.relayFailureEdge(previous, failed)
-		// A failed handover may leave the old address active but unreachable.
-		// Revalidate on a fresh socket; never rebind the still registered path.
-		staleDirect := m.policy != nil && m.direct && m.stale[0] && failedRoute(c, m.routes[0])
 		manual := m.requestedPath()
 		firstRelay := manual > 0 && manual != m.current && !now.Before(retryRelay) && !now.Before(m.retries[manual].until)
-		if !urgent && !firstRelay && (!m.direct || staleDirect) && !now.Before(retryDirect) {
-			var err error
-			if staleDirect {
-				err = m.replaceNetworkPath(c, 0)
-			} else {
-				err = m.probe(c, 0)
-			}
+		if !urgent && !firstRelay && !m.direct && !now.Before(retryDirect) && !m.reserveForHandover(c, 0) {
+			err := m.probe(c, 0)
 			if errors.Is(err, context.Canceled) {
 				continue
 			}
@@ -531,7 +579,7 @@ func (m *rotation) maintain(c *quic.Conn) {
 			due := m.policy == nil && !now.Before(next) && (!m.fallback || (m.direct && !failedRoute(c, m.routes[0])))
 			i = m.nextRelay(now, want, failed, due)
 		}
-		if i != 0 {
+		if i != 0 && !m.reserveForHandover(c, i) {
 			if err := m.probe(c, i); errors.Is(err, context.Canceled) {
 				continue
 			} else if err != nil {
@@ -545,6 +593,8 @@ func (m *rotation) maintain(c *quic.Conn) {
 			if m.policy != nil && m.preference() != want {
 				retryRelay = time.Time{}
 			}
+		} else if m.repairStale(c, now) {
+			continue
 		}
 		if !now.Before(report) {
 			m.report(c)

@@ -31,7 +31,7 @@ normal Mihomo proxy.
 
 ```sh
 git clone https://github.com/tommyhuang6/mp-quic-go ../mp-quic-go
-git -C ../mp-quic-go checkout --detach 43d19bfea0498a1aa1499bc0cec0b044d485c292
+git -C ../mp-quic-go checkout --detach 1a8c3a9800db2c38543e0834cdfb25502436f75b
 go work use ../mp-quic-go
 tags=with_mpquic,with_mpbbr
 go test -tags "$tags" ./adapter/outbound/mpccbridge
@@ -148,13 +148,14 @@ only after replacement validation. An existing upstream relay might itself
 have to reconnect. This is not transparent migration of an ordinary HY2
 or TCP socket and does not ensure uninterrupted delivery during an outage.
 
-The paired QUIC fork enables a separate 900 ms STREAM check on the
-fallback sender and the `-handover` server. With an active backup pair,
-an overdue non-copy STREAM packet can trigger normal failure recovery
+The paired fallback sender and `-handover` server bound the no-ACK
+timer to 3 × SRTT (500–800 ms) only with an active backup pair. A separate
+900 ms check on overdue non-copy STREAM data can trigger failure recovery
 and retransmission on the other path, even while unrelated ACKs arrive.
 The stalled path needs a timely recovery PING ACK while the alternative
 is working. This is a packet-age guard, not an application latency bound:
-both paths may be congested, and PTO retransmissions get new send times.
+both paths may be congested. Same-path retries and splits inherit the
+original byte age; a replacement path gets its own budget.
 It does not change HTTP health checks or the Auto delay threshold.
 `TestAutoSlowRelayDelivery` and `TestAutoSlowRelayUpload` (with_mpbbr)
 check ordered transfer, maximum delivery gap, failover and recovery.
@@ -241,9 +242,11 @@ are available. Automatic candidates also back off after actual failed
 probes, up to 30 minutes, with a shorter retry when no viable relay
 remains. Waiting for an available path ID is not counted as relay failure.
 The page reports pending retry times. An explicit reselection clears the
-wait. Initial
-handshakes are sequential under a bounded dial deadline; a full sweep is
-not guaranteed during a cold-start outage.
+wait. Initial handshakes are sequential under a bounded dial deadline.
+Group retries resume in the automatic pool after the priority candidates;
+a single attempt need not sweep the whole pool. Stale network mappings
+are not promoted over a fresh path. The worker retries stale mappings on
+parked sockets and defers nonessential probes under path-ID pressure.
 
 ## Scope and validation
 

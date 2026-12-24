@@ -48,16 +48,17 @@ type mpSession struct {
 
 type mpProxy struct {
 	*Base
-	opt        MPQUICOption
-	tls        *tls.Config
-	mu         sync.Mutex
-	session    *mpSession
-	active     atomic.Pointer[quic.Conn] // UI reads must not wait for a dial under mu
-	closed     bool
-	stopStatus func()
-	password   string
-	policy     mp.GroupPolicy
-	selection  *mp.PathSelection
+	opt         MPQUICOption
+	tls         *tls.Config
+	mu          sync.Mutex
+	session     *mpSession
+	active      atomic.Pointer[quic.Conn] // UI reads must not wait for a dial under mu
+	closed      bool
+	stopStatus  func()
+	password    string
+	policy      mp.GroupPolicy
+	selection   *mp.PathSelection
+	dialHistory mp.DialHistory // serialized by mu, scoped to this candidate list
 }
 
 func mpSecret(file string) (string, error) {
@@ -184,6 +185,7 @@ func (p *mpProxy) get(ctx context.Context) (*mpSession, error) {
 	}
 	if p.policy != nil {
 		ctx = mp.WithGroupPolicy(ctx, p.policy)
+		ctx = mp.WithDialHistory(ctx, &p.dialHistory)
 		if p.selection != nil {
 			ctx = mp.WithPathSelection(ctx, p.selection)
 		}

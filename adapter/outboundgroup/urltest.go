@@ -121,30 +121,29 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			}
 		}
 
-		fast := proxies[0]
-		minDelay := fast.LastDelayForTestUrl(u.testUrl)
-		fastNotExist := true
-
-		for _, proxy := range proxies[1:] {
-			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
-				fastNotExist = false
-			}
-
+		fast := proxies[0] // fallback if no node is alive
+		minDelay := uint16(0xffff)
+		var current C.Proxy
+		var currentDelay uint16
+		for _, proxy := range proxies {
 			if !proxy.AliveForTestUrl(u.testUrl) {
 				continue
 			}
 
 			delay := proxy.LastDelayForTestUrl(u.testUrl)
+			// Include the first member and use the provider's current instance.
+			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
+				current, currentDelay = proxy, delay
+			}
 			if delay < minDelay {
 				fast = proxy
 				minDelay = delay
 			}
-
 		}
-		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
-			u.fastNode = fast
+		if current != nil && uint32(currentDelay) <= uint32(minDelay)+uint32(u.tolerance) {
+			fast = current
 		}
+		u.fastNode = fast
 		return u.fastNode, nil
 	})
 	if shared && touch { // a shared fastSingle.Do() may cause providers untouched, so we touch them again

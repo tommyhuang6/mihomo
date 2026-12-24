@@ -166,7 +166,15 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		m.policy, _ = ctx.Value(groupPolicyKey{}).(GroupPolicy)
 	}
 	var failures error
-	order := m.dialOrder()
+	var history *DialHistory
+	if m.policy != nil {
+		history, _ = ctx.Value(dialHistoryKey{}).(*DialHistory)
+	}
+	next := 0
+	if history != nil {
+		next = history.next
+	}
+	order, pinned := m.dialOrderFrom(next)
 	for pos, i := range order {
 		if m.paused() {
 			return nil, errors.New("mpquic: no physical network")
@@ -174,6 +182,9 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		addr := m.addrs[i]
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if history != nil && pos >= pinned {
+			history.next = i // zero-based successor of this 1-based candidate
 		}
 		r, err := newRoute(addr, m.addrs[0])
 		if err != nil {
@@ -184,6 +195,12 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		if pos+1 < len(order) {
 			timeout = 2 * time.Second
 		}
+		if deadline, ok := ctx.Deadline(); ok && history != nil && pos < pinned && pinned < len(order) {
+			// A short caller deadline must still leave room for an automatic
+			// candidate and the subsequent application handshake.
+			timeout = min(timeout, time.Until(deadline)/time.Duration(pinned-pos+2))
+		}
+		generation := underlayGeneration.Load()
 		dialCtx, cancel := context.WithTimeout(ctx, timeout)
 		start := time.Now()
 		cfg := Config()
@@ -201,6 +218,9 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		cancel()
 		if err != nil {
 			r.close()
+			if history != nil && pos > pinned && ctx.Err() != nil {
+				history.next = i - 1 // retry a truncated final slot with a full budget
+			}
 			failures = errors.Join(failures, fmt.Errorf("relay %d: %w", i, err))
 			continue
 		}
@@ -220,10 +240,13 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 			}
 		}
 		r.rtt = time.Since(start)
+		if history != nil && i > 0 && i <= m.automaticCount() {
+			history.next = i - 1 // last successful handshake, after pinned choices
+		}
 		m.routes[i] = r
 		m.current = i
 		m.direct = i == 0
-		rotations.Store(c, m)
+		m.publish(c, generation)
 		StatusSession(ctx, c)
 		m.register(c, i)
 		go m.maintain(c)
