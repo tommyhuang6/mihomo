@@ -13,15 +13,26 @@ func NewScheduler() quic.MultipathController {
 	return &scheduler{paths: make(map[quic.PathID]*pathMetrics)}
 }
 
+func newFallbackScheduler() quic.MultipathController {
+	s := NewScheduler().(*scheduler)
+	s.stallTimeout = 900 * time.Millisecond
+	return s
+}
+
+// Optional extension of the paired QUIC fork. The stock library ignores
+// this hint; ordinary aggregation and non-MPQUIC proxies are unchanged.
+func (s *scheduler) MultipathStreamStallTimeout() time.Duration { return s.stallTimeout }
+
 type scheduler struct {
-	access   accessGate
-	policy   loadPolicy
-	mu       sync.Mutex
-	paths    map[quic.PathID]*pathMetrics
-	lastACK  quic.PathID
-	ackOnly  bool
-	ackRun   uint32
-	ackStart time.Time
+	stallTimeout time.Duration
+	access       accessGate
+	policy       loadPolicy
+	mu           sync.Mutex
+	paths        map[quic.PathID]*pathMetrics
+	lastACK      quic.PathID
+	ackOnly      bool
+	ackRun       uint32
+	ackStart     time.Time
 
 	// Only attached to fallback clients with multiple relay candidates.
 	failureWake chan<- struct{}

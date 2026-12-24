@@ -31,7 +31,7 @@ normal Mihomo proxy.
 
 ```sh
 git clone https://github.com/tommyhuang6/mp-quic-go ../mp-quic-go
-git -C ../mp-quic-go checkout --detach b7be07d965a2538ce023e49773f65d45951d41a2
+git -C ../mp-quic-go checkout --detach 43d19bfea0498a1aa1499bc0cec0b044d485c292
 go work use ../mp-quic-go
 tags=with_mpquic,with_mpbbr
 go test -tags "$tags" ./adapter/outbound/mpccbridge
@@ -147,6 +147,17 @@ then standby. It retains the QUIC session and streams, retiring old paths
 only after replacement validation. An existing upstream relay might itself
 have to reconnect. This is not transparent migration of an ordinary HY2
 or TCP socket and does not ensure uninterrupted delivery during an outage.
+
+The paired QUIC fork enables a separate 900 ms STREAM check on the
+fallback sender and the `-handover` server. With an active backup pair,
+an overdue non-copy STREAM packet can trigger normal failure recovery
+and retransmission on the other path, even while unrelated ACKs arrive.
+The stalled path needs a timely recovery PING ACK while the alternative
+is working. This is a packet-age guard, not an application latency bound:
+both paths may be congested, and PTO retransmissions get new send times.
+It does not change HTTP health checks or the Auto delay threshold.
+`TestAutoSlowRelayDelivery` and `TestAutoSlowRelayUpload` (with_mpbbr)
+check ordered transfer, maximum delivery gap, failover and recovery.
 
 Run `TestNativeFallback`, `TestMultipathNetworkHandover`, and
 `TestMultipathHandoverProbeFailure` for primary failure/recovery, simultaneous

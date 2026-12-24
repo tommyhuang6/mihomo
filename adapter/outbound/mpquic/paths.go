@@ -189,6 +189,7 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		cfg := Config()
 		if m.fallback {
 			cfg.MaxPaths = handoverPathIDs
+			cfg.MultipathControllerFactory = newFallbackScheduler
 			// A receiver with no outstanding packets otherwise waits up to
 			// 10s before noticing a silent relay. Only the explicit group
 			// bridge with another relay to try needs the shorter idle PING.

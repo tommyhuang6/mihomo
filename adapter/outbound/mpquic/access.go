@@ -68,10 +68,12 @@ func (o ServerOptions) config() *quic.Config {
 	cfg := Config()
 	if o.Handover {
 		cfg.MaxPaths = handoverPathIDs
+		cfg.MultipathControllerFactory = newFallbackScheduler
 	}
 	if o.AccessMbps != 0 {
+		newController := cfg.MultipathControllerFactory
 		cfg.MultipathControllerFactory = func() quic.MultipathController {
-			m := NewScheduler().(*scheduler)
+			m := newController().(*scheduler)
 			m.access.rate = float64(o.AccessMbps) * 125000
 			return m
 		}
