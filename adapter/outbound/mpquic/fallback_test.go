@@ -47,7 +47,8 @@ func TestNativeFallback(t *testing.T) {
 			}
 			defer server.CloseWithError(0, "")
 			// The backup designation must reach the remote sender before
-			// transferring data. When recovering, also await a direct ACK.
+			// transferring data. A direct ACK on the server can race a
+			// late BACKUP from the client. Await recovery on both ends.
 			wait := func(relay *localRelay, needDirect bool) {
 				t.Helper()
 				for {
@@ -60,8 +61,15 @@ func TestNativeFallback(t *testing.T) {
 						case relay.addr:
 							backup = p.PeerStatus == quic.PathStatusBackup
 						case direct.addr:
-							primary = p.PeerStatus != quic.PathStatusBackup &&
-								!server.MultipathController().(*scheduler).pathFailed(p.ID)
+							if p.PeerStatus == quic.PathStatusBackup || server.MultipathController().(*scheduler).pathFailed(p.ID) {
+								continue
+							}
+							for _, q := range client.Paths() {
+								if q.ID == p.ID && q.State == quic.PathStateActive {
+									primary = q.PeerStatus != quic.PathStatusBackup &&
+										!client.MultipathController().(*scheduler).pathFailed(q.ID)
+								}
+							}
 						}
 					}
 					_, selected, _ := RelayStatus(client)
