@@ -78,6 +78,12 @@ func (m *rotation) requestedPath() int {
 	return i
 }
 
+// Selection -2 names the automatic relay pool, not a pinned endpoint.
+// Keep chasing its URL-test winner independently of the serving member.
+func (m *rotation) relayPoolSelected() bool {
+	return m.selection != nil && m.selection.request.Load() == -1
+}
+
 func (m *rotation) slowDirect() bool {
 	return m.selection != nil && m.selection.AutoPreferRelay != nil &&
 		m.selection.request.Load() == 0 && m.selection.AutoPreferRelay()
@@ -93,7 +99,12 @@ func (m *rotation) applySelection(c *quic.Conn) {
 	want := m.requestedPath()
 	// Use a validated automatic relay, never a manual-only tunnel or a
 	// merely nominated candidate. Rotation still follows the URL-test winner.
-	if want == -1 && m.slowDirect() && m.current <= m.automaticCount() {
+	if m.relayPoolSelected() {
+		want = 0
+		if m.current <= m.automaticCount() {
+			want = m.current
+		}
+	} else if want == -1 && m.slowDirect() && m.current <= m.automaticCount() {
 		want = m.current
 	}
 	// Active describes QUIC validation, not the current network. Prefer the

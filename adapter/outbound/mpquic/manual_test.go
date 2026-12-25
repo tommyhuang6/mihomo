@@ -127,6 +127,27 @@ func TestManualSelectionKeepsStream(t *testing.T) {
 	}
 
 	chunk("auto", 0, 1)
+	// A group request may use another validated member until the new
+	// URL-test winner is usable. An explicit node selection must not.
+	links[2].blocked.Store(true)
+	selection.Set(2)
+	wait("pinned B", func() bool { return links[2].upDrop.Load() != 0 })
+	chunk("keep direct until pinned B is ready", 0, 1)
+	links[2].upDrop.Store(0)
+	chain.Store(2)
+	selection.Set(-2)
+	wait("unreachable URL-test winner", func() bool { return links[2].upDrop.Load() != 0 })
+	time.Sleep(120 * time.Millisecond)
+	if got, ok := ActiveCandidate(client); !ok || got != 1 {
+		t.Fatalf("validated spare A was not promoted: active=%d ok=%t", got, ok)
+	}
+	chunk("validated A until B ready", 1, 0)
+	links[2].blocked.Store(false)
+	chunk("winner B validated", 2, 0)
+	chain.Store(1)
+	selection.Set(-1)
+	chunk("restore after group", 0, 1)
+	links[2].upDrop.Store(0)
 	slow.Store(true)
 	chunk("slow direct, Auto uses A", 1, 0)
 	selection.Set(0)
@@ -223,6 +244,11 @@ func TestManualOnlyRelayScope(t *testing.T) {
 	if i := m.nextRelay(now, m.preference(), false, false); i < 2 || i > 15 {
 		t.Fatalf("manual-only spare retained after Auto: %d", i)
 	}
+	m.selection.Set(-2)
+	if got := m.nextRelay(now, m.preference(), false, false); got < 2 || got > 15 {
+		t.Fatalf("manual-only spare retained after group request: %d", got)
+	}
+	m.selection.Set(-1)
 	for range 32 {
 		if got := m.nextRelay(now, m.preference(), true, false); got < 1 || got > 15 {
 			t.Fatalf("invalid automatic rescue relay: %d", got)

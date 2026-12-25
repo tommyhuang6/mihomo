@@ -231,7 +231,7 @@ func DialCandidates(ctx context.Context, tlsConfig *tls.Config, first string, gr
 		}
 		// Even a standby can complete the handshake when the preferred
 		// route is down. A lone backup remains usable.
-		m.relayPrimary = i > 0 && (m.requestedPath() == i || (i <= m.automaticCount() && m.slowDirect()))
+		m.relayPrimary = i > 0 && (m.requestedPath() == i || (i <= m.automaticCount() && (m.relayPoolSelected() || m.slowDirect())))
 		if m.backup(i) {
 			if err := c.SetPathStatus(0, quic.PathStatusBackup); err != nil {
 				c.CloseWithError(0, "")

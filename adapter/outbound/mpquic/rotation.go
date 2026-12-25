@@ -320,7 +320,7 @@ func (m *rotation) probe(c *quic.Conn, i int) error {
 		}
 		// The candidate is still marked Backup. A preference may have
 		// changed while validating it, so re-check before retiring anything.
-		replace := want == i || (m.current > m.automaticCount() && m.requestedPath() <= 0) || !activeRoute(c, old) || failedRoute(c, old) ||
+		replace := want == i || (m.current > m.automaticCount() && (m.requestedPath() <= 0 || m.relayPoolSelected())) || !activeRoute(c, old) || failedRoute(c, old) ||
 			(m.policy == nil && want == 0 && r.rtt > 0 && oldRTT > m.tolerance && r.rtt < oldRTT-m.tolerance)
 		status := quic.PathStatusAvailable
 		if m.backup(i) {
@@ -469,7 +469,7 @@ func (m *rotation) nextRelay(now time.Time, want int, failed, due bool) int {
 	}
 	// Do not keep a manual-only tunnel as the automatic spare merely
 	// because the URL-test winner is cooling down. Try another member.
-	retireManual := m.current > n && m.requestedPath() <= 0
+	retireManual := m.current > n && (m.requestedPath() <= 0 || m.relayPoolSelected())
 	if m.current != 0 && !failed && !retireManual && (want != 0 || !due) {
 		return 0
 	}
@@ -518,6 +518,7 @@ func (m *rotation) maintain(c *quic.Conn) {
 	defer tick.Stop()
 	next, report := time.Now().Add(m.step), time.Now().Add(30*time.Second)
 	var retryDirect, retryRelay time.Time
+	var retryRequested bool
 	for c.Context().Err() == nil {
 		if m.paused() {
 			select {
@@ -536,14 +537,20 @@ func (m *rotation) maintain(c *quic.Conn) {
 		}
 		select {
 		case <-m.wake:
-			retryDirect, retryRelay = time.Time{}, time.Time{}
-			m.retryPreferred()
+			retryRequested = true
 		default:
 		}
 		previous := m.current
 		m.refresh(c)
 		if changed, _ := m.readPolicy(); changed {
 			retryRelay = time.Time{}
+		}
+		// A group selection can race a new URL-test winner. Retry that
+		// winner, not the cached one, only on an explicit wake.
+		if retryRequested {
+			retryRequested = false
+			retryDirect, retryRelay = time.Time{}, time.Time{}
+			m.retryPreferred()
 		}
 		m.applySelection(c)
 		now := time.Now()
@@ -610,8 +617,7 @@ func (m *rotation) maintain(c *quic.Conn) {
 		case <-m.changed:
 			m.handover(c)
 		case <-m.wake:
-			retryDirect, retryRelay = time.Time{}, time.Time{}
-			m.retryPreferred()
+			retryRequested = true
 		}
 	}
 }
